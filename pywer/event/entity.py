@@ -29,6 +29,15 @@ class EntityDamageByEntityEvent(EntityDamageEvent):
         self.damager = damager
 
 
+class EntityRegainHealthEvent(Cancellable, EntityEvent):
+    """Fired when an entity heals (natural regeneration, food, potions)."""
+
+    def __init__(self, entity: Any, amount: float, cause: str = "generic") -> None:
+        super().__init__(entity)
+        self.amount = float(amount)
+        self.cause = cause
+
+
 class EntitySpawnEvent(Cancellable, EntityEvent):
     """Fired when an entity is spawned into the world."""
 

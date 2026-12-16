@@ -7,17 +7,66 @@ from ..util.nbt import T_BYTE, T_INT, T_STR, block_state_hash
 from ..data.item_table import item_runtime_id
 
 BLOCK_DEFS = {}  # key -> (identifier, states)
-BLOCK_RUNTIME = {}  # key -> network block id (signed)
+BLOCK_RUNTIME = {}  # key -> network block runtime id
 BLOCK_KEYS = []  # index -> key (used by the chunk builder)
 BLOCK_INDEX = {}  # key -> index
 
+# Canonical network runtime ids for protocol 766 (Bedrock 1.21.50).
+#
+# The wire runtime id is NOT a hash of the block state: it is the *index* of the
+# state in the client's built-in block palette
+# (canonical_block_states-1.21.50.nbt, 15162 entries). PocketMine-MP sends an
+# empty StartGame block palette and ``blockNetworkIdsAreHashes = false`` for this
+# version, so chunk palettes and UpdateBlock carry these indices and the client
+# resolves them against its own palette. Using a state hash here (the previous
+# behaviour) produced ids the client could not resolve, so no block rendered.
+CANONICAL_RUNTIME = {
+    "air": 11996,
+    "stone": 2403,
+    "grass_block": 10539,
+    "dirt": 9362,
+    "coarse_dirt": 6304,
+    "sand": 5895,
+    "gravel": 15123,
+    "cobblestone": 4904,
+    "oak_planks": 13758,
+    "sandstone": 4953,
+    "bedrock": 12537,
+    "water": 8785,
+    "oak_log": 1254,
+    "oak_leaves": 2623,
+    "crafting_table": 10023,
+    # 1.21.50 chest carries ``minecraft:cardinal_direction``; "north" is the
+    # vanilla default facing.
+    "chest": 12695,
+    "furnace": 14121,
+    "lit_furnace": 13245,
+    "blast_furnace": 13782,
+    "smoker": 2398,
+    "tnt": 12014,
+    "enchanting_table": 12058,
+    "brewing_stand": 13766,
+    "stonecutter_block": 13789,
+    "anvil": 11963,
+    "gold_block": 1305,
+}
 
-def register_block(key, identifier=None, states=None):
-    """Add a block to the server. states example: {"pillar_axis": (T_STR, "y"), "persistent_bit": (T_BYTE, 0)}"""
+
+def register_block(key, identifier=None, states=None, runtime_id=None):
+    """Add a block to the server. states example: {"pillar_axis": (T_STR, "y"), "persistent_bit": (T_BYTE, 0)}
+
+    ``runtime_id`` is the canonical network runtime id. When omitted it is taken
+    from :data:`CANONICAL_RUNTIME`; an unknown block falls back to a state hash
+    only so custom registrations do not crash (such a block will not render).
+    """
     identifier = identifier or ("minecraft:" + key)
     states = dict(states or {})
     BLOCK_DEFS[key] = (identifier, states)
-    BLOCK_RUNTIME[key] = block_state_hash(identifier, states)
+    if runtime_id is None:
+        runtime_id = CANONICAL_RUNTIME.get(key)
+    if runtime_id is None:
+        runtime_id = block_state_hash(identifier, states)
+    BLOCK_RUNTIME[key] = runtime_id
     if key not in BLOCK_INDEX:
         BLOCK_INDEX[key] = len(BLOCK_KEYS)
         BLOCK_KEYS.append(key)
@@ -42,7 +91,24 @@ register_block("water", states={"liquid_depth": (T_INT, 0)})
 register_block("oak_log", states={"pillar_axis": (T_STR, "y")})
 register_block("oak_leaves", states={"persistent_bit": (T_BYTE, 0), "update_bit": (T_BYTE, 0)})
 register_block("crafting_table")
-register_block("chest", states={"facing_direction": (T_INT, 2)})
+register_block("chest", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("furnace", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("lit_furnace", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("blast_furnace", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("smoker", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("tnt", states={"explode_bit": (T_BYTE, 0)})
+register_block("enchanting_table")
+register_block(
+    "brewing_stand",
+    states={
+        "brewing_stand_slot_a_bit": (T_BYTE, 0),
+        "brewing_stand_slot_b_bit": (T_BYTE, 0),
+        "brewing_stand_slot_c_bit": (T_BYTE, 0),
+    },
+)
+register_block("stonecutter_block", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("anvil", states={"minecraft:cardinal_direction": (T_STR, "north")})
+register_block("gold_block")
 
 # ---------------------------------------------------------------- tools
 # BlockToolType (PocketMine bit values)
@@ -65,6 +131,16 @@ BLOCK_TOOL = {
     "grass_block": (TOOL_SHOVEL, 0),
     "sand": (TOOL_SHOVEL, 0),
     "gravel": (TOOL_SHOVEL, 0),
+    "furnace": (TOOL_PICKAXE, 1),
+    "lit_furnace": (TOOL_PICKAXE, 1),
+    "blast_furnace": (TOOL_PICKAXE, 1),
+    "smoker": (TOOL_PICKAXE, 1),
+    "stonecutter_block": (TOOL_PICKAXE, 1),
+    "anvil": (TOOL_PICKAXE, 1),
+    "gold_block": (TOOL_PICKAXE, 1),
+    "enchanting_table": (TOOL_PICKAXE, 1),
+    "tnt": (TOOL_NONE, 0),
+    "brewing_stand": (TOOL_NONE, 0),
     "oak_log": (TOOL_AXE, 0),
     "oak_planks": (TOOL_AXE, 0),
     "crafting_table": (TOOL_AXE, 0),
@@ -111,6 +187,16 @@ ITEM_RUNTIME = {
         "water",
         "crafting_table",
         "chest",
+        "furnace",
+        "lit_furnace",
+        "blast_furnace",
+        "smoker",
+        "tnt",
+        "enchanting_table",
+        "brewing_stand",
+        "stonecutter_block",
+        "anvil",
+        "gold_block",
         "stick",
         "flint",
         "shears",
@@ -146,6 +232,16 @@ DROP_FOR_BLOCK = {
     "oak_planks": [("oak_planks", 1)],
     "crafting_table": [("crafting_table", 1)],
     "chest": [("chest", 1)],
+    "furnace": [("furnace", 1)],
+    "lit_furnace": [("furnace", 1)],
+    "blast_furnace": [("blast_furnace", 1)],
+    "smoker": [("smoker", 1)],
+    "tnt": [("tnt", 1)],
+    "enchanting_table": [("enchanting_table", 1)],
+    "brewing_stand": [("brewing_stand", 1)],
+    "stonecutter_block": [("stonecutter_block", 1)],
+    "anvil": [("anvil", 1)],
+    "gold_block": [("gold_block", 1)],
 }
 
 # Vanilla secondary drops
@@ -166,6 +262,16 @@ BLOCK_SOUND = {
     "oak_planks": ("dig.wood", "step.wood", "place.wood"),
     "crafting_table": ("dig.wood", "step.wood", "place.wood"),
     "chest": ("dig.wood", "step.wood", "place.wood"),
+    "furnace": ("dig.stone", "step.stone", "place.stone"),
+    "lit_furnace": ("dig.stone", "step.stone", "place.stone"),
+    "blast_furnace": ("dig.stone", "step.stone", "place.stone"),
+    "smoker": ("dig.stone", "step.stone", "place.stone"),
+    "tnt": ("dig.grass", "step.grass", "place.grass"),
+    "enchanting_table": ("dig.stone", "step.stone", "place.stone"),
+    "brewing_stand": ("dig.stone", "step.stone", "place.stone"),
+    "stonecutter_block": ("dig.stone", "step.stone", "place.stone"),
+    "anvil": ("dig.stone", "step.stone", "place.stone"),
+    "gold_block": ("dig.stone", "step.stone", "place.stone"),
     "oak_leaves": ("dig.grass", "step.grass", "place.grass"),
     "water": ("dig.water", "step.water", "place.water"),
     "air": ("dig.grass", "step.grass", "place.grass"),
@@ -192,6 +298,16 @@ BLOCK_HARDNESS = {
     "oak_planks": 2.0,
     "crafting_table": 2.5,
     "chest": 2.5,
+    "furnace": 3.5,
+    "lit_furnace": 3.5,
+    "blast_furnace": 3.5,
+    "smoker": 3.5,
+    "tnt": 0.0,
+    "enchanting_table": 5.0,
+    "brewing_stand": 0.5,
+    "stonecutter_block": 3.5,
+    "anvil": 5.0,
+    "gold_block": 3.0,
     "oak_leaves": 0.2,
     "bedrock": float("inf"),
     "water": float("inf"),

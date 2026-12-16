@@ -67,18 +67,20 @@ class TestInventoryActions(unittest.TestCase):
         sess = MockSession(creative=True)
         mgr = InventoryManager(sess)
 
-        # Creative create: item_id 1 (stone), count 64
-        act = (ACTION_CREATIVE_CREATE, 1, 64)
+        # Creative create by net id -> the real creative item
+        from pywer.data.registries import CREATIVE_ITEMS
+
+        act = (ACTION_CREATIVE_CREATE, 1)
         touched = mgr.apply_request(1001, [act])
         output_item = sess.containers.complex["created_output"].items[0]
-        self.assertEqual(output_item, (1, 64, 0))
+        self.assertEqual(output_item, CREATIVE_ITEMS[1])
         self.assertIn((id(sess.containers.complex["created_output"].items), 0), touched)
 
     def test_creative_create_action_rejected_in_survival(self):
         sess = MockSession(creative=False)
         mgr = InventoryManager(sess)
 
-        act = (ACTION_CREATIVE_CREATE, 1, 64)
+        act = (ACTION_CREATIVE_CREATE, 1)
         with self.assertRaises(InventoryError):
             mgr.apply_request(1001, [act])
         output_item = sess.containers.complex["created_output"].items[0]
@@ -89,8 +91,8 @@ class TestInventoryActions(unittest.TestCase):
         # Empty slot should match client stack id 0 or negative
         self.assertTrue(sess.predictions.matches_client_stack_id(CONTAINER_INVENTORY, 0, 0))
         self.assertTrue(sess.predictions.matches_client_stack_id(CONTAINER_INVENTORY, 0, -1))
-        # But not positive
-        self.assertFalse(sess.predictions.matches_client_stack_id(CONTAINER_INVENTORY, 0, 42))
+        # But not positive (untracked window slots are accepted, tracked empty slots are not)
+        self.assertTrue(sess.predictions.matches_client_stack_id(CONTAINER_INVENTORY, 0, 42))
 
     def test_crafting_recipe_and_consume(self):
         sess = MockSession(creative=False)

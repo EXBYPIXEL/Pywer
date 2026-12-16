@@ -6,6 +6,7 @@ import random
 import select
 import socket
 import struct
+import math
 import time
 
 from .. import config, __version__
@@ -38,7 +39,7 @@ from ..packets.spawn import build_add_player
 from ..packets.text import build_text
 from ..player.movement import NETWORK_EYE_OFFSET
 from ..player.session import Session
-from ..event import manager as events, PlayerJoinEvent, PlayerQuitEvent, ServerLoadEvent, ServerStopEvent
+from ..event import manager as events, PlayerJoinEvent, PlayerLoginEvent, PlayerQuitEvent, ServerLoadEvent, ServerStopEvent
 from .worker import WorkerFailure, WorkerPool
 from ..entity.manager import EntityManager, resolve_actor
 from ..world.cache import ChunkCache
@@ -98,6 +99,33 @@ def build_motd(guid, port, online=0):
     )
 
 
+_FURNACE_FUEL = None
+
+
+def _furnace_fuel():
+    """Item runtime id -> burn ticks for furnace fuel."""
+    global _FURNACE_FUEL
+    if _FURNACE_FUEL is not None:
+        return _FURNACE_FUEL
+    from ..data.item_table import item_runtime_id
+
+    ticks = {
+        "minecraft:coal": 1600, "minecraft:charcoal": 1600, "minecraft:coal_block": 16000,
+        "minecraft:oak_planks": 300, "minecraft:spruce_planks": 300, "minecraft:birch_planks": 300,
+        "minecraft:jungle_planks": 300, "minecraft:acacia_planks": 300, "minecraft:dark_oak_planks": 300,
+        "minecraft:oak_log": 300, "minecraft:spruce_log": 300, "minecraft:birch_log": 300,
+        "minecraft:jungle_log": 300, "minecraft:acacia_log": 300, "minecraft:dark_oak_log": 300,
+        "minecraft:stick": 100, "minecraft:blaze_rod": 2400, "minecraft:lava_bucket": 20000,
+    }
+    m = {}
+    for name, t in ticks.items():
+        rid = item_runtime_id(name)
+        if rid is not None:
+            m[rid] = t
+    _FURNACE_FUEL = m
+    return m
+
+
 class Server:
     SEND_TIMEOUT = 2.0
 
@@ -123,6 +151,8 @@ class Server:
         self._last_save = time.time()
         self._window_id = CONTAINER_ID_FIRST
         self.chests = {}
+        self.furnaces = {}
+        self.pending_explosions = []
         self.worker_pool = WorkerPool()
         self.chunk_cache = ChunkCache()
         self.scheduler = ServerScheduler(self)
@@ -314,7 +344,19 @@ class Server:
         # Inbound AnimatePacket is not relayed, so without this other players never saw
         # the swing of a hit - only the miss path (F_MISSED_SWING) animated anything.
         attacker.broadcast_arm_swing()
-        target.damage(1.0, attacker)
+        attacker.add_exhaustion(0.1)  # PlayerExhaustEvent::CAUSE_ATTACK
+        was_dead = getattr(target, "dead", False)
+        target.damage(attacker.attack_damage_value(), attacker)
+        if (
+            not was_dead
+            and getattr(target, "dead", False)
+            and getattr(target, "identifier", None)
+        ):
+            tpos = getattr(target, "pos", None) or attacker.feet()
+            attacker._drop_xp(
+                getattr(target, "xp_reward", 1),
+                (tpos[0], tpos[1] + 0.5, tpos[2]),
+            )
         return True
 
     def break_block(self, p, x, y, z, old_key=None):
@@ -339,6 +381,13 @@ class Server:
                     ikey = item_key_for_id(item[0])
                     if ikey:
                         self.drop_item((x + 0.5, y + 1.0, z + 0.5), ikey, item[1])
+        if key in ("furnace", "lit_furnace", "blast_furnace", "smoker") and (x, y, z) in self.furnaces:
+            furnace = self.furnaces.pop((x, y, z))
+            for item in furnace["items"]:
+                if item[0] != 0 and item[1] > 0:
+                    ikey = item_key_for_id(item[0])
+                    if ikey:
+                        self.drop_item((x + 0.5, y + 1.0, z + 0.5), ikey, item[1])
         if not drops:
             dbg("World", "no drops for %s at %d,%d,%d (tool %s)" % (key, x, y, z, held))
         return True
@@ -353,6 +402,158 @@ class Server:
     def tick_item_entities(self, now, dt):
         """Tick all entities through EntityManager."""
         self.entity_mgr.tick(now, dt, is_solid)
+
+    def tick_furnaces(self, now):
+        """Smelt furnace contents: consume fuel, advance cook time, produce output."""
+        if not self.furnaces:
+            return
+        fuel_map = _furnace_fuel()
+        for pos, f in list(self.furnaces.items()):
+            items = f["items"]
+            if f.get("burn", 0) <= 0:
+                f["burn"] = 0
+                fuel = items[1]
+                ticks = fuel_map.get(fuel[0], 0) if fuel[0] else 0
+                if ticks > 0 and self._furnace_can(items):
+                    from ..player.inventory import ITEM_AIR, item_tuple
+
+                    count = fuel[1]
+                    items[1] = ITEM_AIR if count <= 1 else item_tuple(fuel[0], count - 1, fuel[2])
+                    f["burn"] = ticks
+                    self._furnace_sync(pos)
+            if f.get("burn", 0) > 0:
+                f["burn"] -= 1
+                if self._furnace_can(items):
+                    f["cook"] = f.get("cook", 0) + 1
+                    if f["cook"] >= 200:
+                        f["cook"] = 0
+                        self._furnace_smelt(pos, items)
+                else:
+                    f["cook"] = 0
+
+    def _furnace_can(self, items):
+        from ..player.recipes import SMELTING
+
+        inp = items[0]
+        if not inp[0] or inp[0] not in SMELTING:
+            return False
+        res = SMELTING[inp[0]]
+        out = items[2]
+        if out[0] == 0:
+            return True
+        return out[0] == res[0] and out[1] + res[1] <= 64
+
+    def _furnace_smelt(self, pos, items):
+        from ..player.recipes import SMELTING
+        from ..player.inventory import ITEM_AIR, item_tuple
+
+        res = SMELTING.get(items[0][0])
+        if not res:
+            return
+        oid, oc, om = res
+        out = items[2]
+        cur = out[1] if out[0] == oid else 0
+        items[2] = item_tuple(oid, cur + oc, om)
+        c = items[0][1]
+        items[0] = ITEM_AIR if c <= 1 else item_tuple(items[0][0], c - 1, items[0][2])
+        self._furnace_sync(pos)
+        try:
+            from ..entity.item import ExperienceOrb
+
+            self.entity_mgr.spawn(
+                ExperienceOrb,
+                xp=max(1, oc),
+                pos=(pos[0] + 0.5, pos[1] + 1.0, pos[2] + 0.5),
+                motion=(0.0, 0.1, 0.0),
+                spawned_at=time.time(),
+            )
+        except Exception:
+            pass
+
+    def _furnace_sync(self, pos):
+        from ..protocol.inventory import WINDOW_FURNACE, build_inventory_content
+        from ..protocol.packet_ids import PID_INVENTORY_CONTENT
+
+        f = self.furnaces.get(pos)
+        if f is None:
+            return
+        for s in list(self.sessions.values()):
+            if (
+                getattr(s, "open_window", False)
+                and getattr(s, "open_window_type", None) == WINDOW_FURNACE
+                and getattr(s, "open_window_pos", None) == pos
+            ):
+                try:
+                    s.send_packet(
+                        PID_INVENTORY_CONTENT,
+                        build_inventory_content(
+                            s.open_window_id, f["items"], container_id=s.open_window_id
+                        ),
+                    )
+                except Exception:
+                    pass
+
+    def prime_tnt(self, pos):
+        """Ignite a TNT block: it disappears and explodes after a short fuse."""
+        if self.set_block(pos[0], pos[1], pos[2], "air"):
+            self.pending_explosions.append((time.time() + 4.0, tuple(pos), 3.0))
+
+    def tick_explosions(self, now):
+        if not self.pending_explosions:
+            return
+        due = [e for e in self.pending_explosions if e[0] <= now]
+        if not due:
+            return
+        self.pending_explosions = [e for e in self.pending_explosions if e[0] > now]
+        for _, pos, radius in due:
+            self.explode(pos, radius)
+
+    def explode(self, pos, radius):
+        """Destroy nearby blocks and damage/knock back entities (rough vanilla blast)."""
+        px, py, pz = pos
+        r = int(math.ceil(radius))
+        for dx in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                for dz in range(-r, r + 1):
+                    if dx * dx + dy * dy + dz * dz > radius * radius:
+                        continue
+                    x, y, z = px + dx, py + dy, pz + dz
+                    key = get_block(x, y, z)
+                    if key in ("air", "water", "bedrock"):
+                        continue
+                    self.set_block(x, y, z, "air")
+        for e in self.entity_mgr.entities_near((px, py, pz), radius):
+            feet = getattr(e, "feet", None)
+            if not callable(feet) or getattr(e, "dead", False):
+                continue
+            fx, fy, fz = feet()
+            d2 = (fx - px) ** 2 + (fy - py) ** 2 + (fz - pz) ** 2
+            if d2 > radius * radius:
+                continue
+            dist = math.sqrt(d2)
+            power = max(0.0, 1.0 - dist / (radius * 2))
+            dmg = (power * power + power) / 2.0 * 7.0 * radius + 1.0
+            damage = getattr(e, "damage", None)
+            if callable(damage):
+                try:
+                    damage(dmg, cause="entity_explosion")
+                except TypeError:
+                    damage(dmg)
+        for p in (self.playing() if hasattr(self, "playing") else []):
+            try:
+                fx, fy, fz = p.feet()
+            except Exception:
+                continue
+            d2 = (fx - px) ** 2 + (fy - py) ** 2 + (fz - pz) ** 2
+            if d2 > radius * radius:
+                continue
+            dist = math.sqrt(d2)
+            power = max(0.0, 1.0 - dist / (radius * 2))
+            dmg = (power * power + power) / 2.0 * 7.0 * radius + 1.0
+            try:
+                p.damage(dmg, cause="entity_explosion")
+            except Exception:
+                pass
 
     def set_block(self, x, y, z, key):
         """Change one block for everybody (also stored, so later chunk loads see it)."""
@@ -425,14 +626,40 @@ class Server:
                 return i
         return None
 
+    def op_player(self, name):
+        n = 0
+        for s in list(self.sessions.values()):
+            if name == "*" or getattr(s, "name", "").lower() == name.lower():
+                s.is_op = True
+                n += 1
+        if n and hasattr(self, "save_all"):
+            self.save_all()
+        return n
+
+    def deop_player(self, name):
+        n = 0
+        for s in list(self.sessions.values()):
+            if name == "*" or getattr(s, "name", "").lower() == name.lower():
+                s.is_op = False
+                n += 1
+        return n
+
     def command(self, p, line):
         sender = PlayerCommandSender(p) if not isinstance(p, CommandSender) else p
         return self.command_mgr.dispatch(sender, line)
 
     def on_join(self, p):
+        ev_login = events.call(PlayerLoginEvent(p, "disconnected"))
+        if ev_login.is_cancelled:
+            log(
+                "Player",
+                "%s login denied: %s" % (p.name, ev_login.kick_message or "cancelled"),
+            )
+            p.disconnect(ev_login.kick_message or "disconnected")
+            return
         others = self.playing(exclude=p)
         p.send_packets(
-            [Session._pk(PID_PLAYER_LIST, build_player_list_add(others + [p]))]
+            [Session._pk(PID_PLAYER_LIST, build_player_list_add(others))]
             + [Session._pk(PID_ADD_PLAYER, build_add_player(o)) for o in others]
         )
         for o in others:
@@ -557,6 +784,8 @@ class Server:
         dt = min(0.1, max(0.0, now - self._last_tick)) if self._last_tick else 0.0
         self._last_tick = now
         self.tick_item_entities(now, dt)
+        self.tick_furnaces(now)
+        self.tick_explosions(now)
         for a, s in list(self.sessions.items()):
             try:
                 s.tick(now)

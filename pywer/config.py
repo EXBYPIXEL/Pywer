@@ -46,7 +46,7 @@ VALID_GAMEMODES = (0, 1, 2, 3, 5, 6)
 SIMPLE = [
     _opt("PORT", "int", "server-port", 19132, "UDP port the server listens on."),
     _opt("BIND", "str", "server-ip", "0.0.0.0", "Address to bind to (0.0.0.0 = every interface)."),
-    _opt("SERVER_TITLE", "str", "motd", "§epywer-v0.9.1dev", "Server name shown in the client's server list."),
+    _opt("SERVER_TITLE", "str", "motd", "pywer-v0.9.1dev", "Server name shown in the client's server list."),
     _opt("MAX_PLAYERS", "int", "max-players", 8, "Players allowed at the same time."),
     _opt("GAMEMODE", "int", "gamemode", 0, "0 = survival, 1 = creative."),
     _opt("SEED", "int", "level-seed", 1337, "World seed, used until a world has been saved to world_data/."),
@@ -81,8 +81,10 @@ ADVANCED = [
          "New chunks sent per movement packet while a player is streaming in.", "streaming"),
     _opt("BREAK_INPUT_TIMEOUT", "float", "break-input-timeout", 0.5,
          "Seconds without a continue-destroy-block packet before a block break is cancelled.", "gameplay"),
-    _opt("USE_BLOCK_HASHES", "bool", "use-block-hashes", True,
-         "Send network block ids as an FNV-1a hash of the block state instead of a palette index.", "gameplay"),
+    _opt("USE_BLOCK_HASHES", "bool", "use-block-hashes", False,
+         "Tell the client that network block ids are state hashes. Must stay off: pywer "
+         "sends canonical palette indices (matching PocketMine), so the StartGame flag "
+         "blockNetworkIdsAreHashes has to be false or no block renders.", "gameplay"),
     _opt("SEND_CREATIVE", "bool", "send-creative", True, "Send the creative item list to joining players.", "packets"),
     _opt("SEND_ACTOR_IDS", "bool", "send-actor-ids", False,
          "Send the actor id table. Needs real data files that are not shipped yet.", "packets"),

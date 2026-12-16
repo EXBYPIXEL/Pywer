@@ -350,6 +350,60 @@ class CommandManager:
                     sender.send_message("teleported to %.1f %.1f %.1f" % tuple(t))
                 return True
 
+        class GamemodeCommand(Command):
+            def __init__(self):
+                super().__init__(
+                    "gamemode",
+                    description="Changes your game mode",
+                    usage="/gamemode <survival|creative|adventure|spectator|0-3>",
+                    aliases=["gm"],
+                )
+
+            def execute(self, sender: CommandSender, args: List[str]) -> bool:
+                if not sender.is_player:
+                    sender.send_message("Only players can use /gamemode.")
+                    return True
+                if not args:
+                    return False
+                modes = {
+                    "survival": 0, "creative": 1, "adventure": 2, "spectator": 6,
+                    "s": 0, "c": 1, "a": 2, "sp": 6,
+                }
+                mode = modes.get(args[0].lower())
+                if mode is None:
+                    try:
+                        mode = int(args[0])
+                    except ValueError:
+                        return False
+                p = getattr(sender, "player", None)
+                if p is not None and p.set_gamemode(mode):
+                    sender.send_message("§aGame mode set to %s" % args[0])
+                else:
+                    sender.send_message("§cInvalid game mode: %s" % args[0])
+                return True
+
+        class OpCommand(Command):
+            def __init__(self):
+                super().__init__("op", description="Grants operator status", usage="/op <player>")
+
+            def execute(self, sender: CommandSender, args: List[str]) -> bool:
+                if not args:
+                    return False
+                n = mgr.server.op_player(args[0]) if mgr.server else 0
+                sender.send_message("§aOpped %d player(s)" % n)
+                return True
+
+        class DeopCommand(Command):
+            def __init__(self):
+                super().__init__("deop", description="Revokes operator status", usage="/deop <player>")
+
+            def execute(self, sender: CommandSender, args: List[str]) -> bool:
+                if not args:
+                    return False
+                n = mgr.server.deop_player(args[0]) if mgr.server else 0
+                sender.send_message("§aDe-opped %d player(s)" % n)
+                return True
+
         self.register_command(HelpCommand())
         self.register_command(PluginsCommand())
         self.register_command(VersionCommand())
@@ -360,4 +414,7 @@ class CommandManager:
         self.register_command(GiveCommand())
         self.register_command(InvCommand())
         self.register_command(SetBlockCommand())
+        self.register_command(GamemodeCommand())
+        self.register_command(OpCommand())
+        self.register_command(DeopCommand())
         self.register_command(TeleportCommand())

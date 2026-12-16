@@ -4,3 +4,8 @@ __pycache__/
 world_data/
 plugins/data/
 pywer.txt
+.scratch/
+*.zip
+backtrace.txt
+bedrock_flat_server_backup_run_chunk_join.py
+changes_by_chatgpt.md

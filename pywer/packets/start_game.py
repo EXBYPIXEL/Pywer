@@ -10,12 +10,17 @@ from ..data.item_table import ITEM_TABLE
 from ..world.terrain import SPAWN
 
 
-def build_start_game(runtime_id, gamemode=None):
+def build_start_game(runtime_id, gamemode=None, player_feet=None):
     """Field order follows BedrockProtocol StartGamePacket for 1.21.50.
 
     `gamemode` is the *player's* game type; the LevelSettings game type below stays on
     config.GAMEMODE because that is the world default. Both are validated: a value the
     protocol does not define must not be written into a packet.
+
+    `player_feet` is where the client spawns the player. PocketMine spawns the client at
+    the player's *restored* position; using the world spawn here instead made a returning
+    player appear at the world spawn and then get snapped back hundreds of blocks by the
+    server, which crashes the client.
     """
     w = ByteWriter()
     world_gamemode = config.GAMEMODE if config.GAMEMODE in config.VALID_GAMEMODES else 0
@@ -23,10 +28,11 @@ def build_start_game(runtime_id, gamemode=None):
         gamemode = world_gamemode
     if gamemode not in config.VALID_GAMEMODES:
         gamemode = 0
+    feet = player_feet if player_feet is not None else SPAWN
     w.write_varint64(runtime_id)  # actorUniqueId
     w.write_varuint64(runtime_id)  # actorRuntimeId
     w.write_varint32(gamemode)  # player gamemode
-    for v in (SPAWN[0] + 0.5, SPAWN[1] + 1.62, SPAWN[2] + 0.5):
+    for v in (feet[0], feet[1] + 1.62, feet[2]):
         w.write_float(v)
     w.write_float(0.0)
     w.write_float(0.0)  # pitch, yaw
@@ -59,8 +65,12 @@ def build_start_game(runtime_id, gamemode=None):
     w.write_varint32(4)
     w.write_varint32(4)  # xbox / platform broadcast mode
     w.write_bool(True)  # commands enabled
-    w.write_bool(False)  # texture packs required
-    w.write_varuint32(0)  # game rules
+    w.write_bool(True)  # texture packs required (PocketMine's LevelSettings default)
+    # PocketMine-MP 5.24 sends only naturalregeneration here. Keep the rule set minimal:
+    # unknown extra rules may be consumed by the client's Gameface menu code.
+    # Format: count, then name, isPlayerModifiable, typeId(BOOL=1), value.
+    w.write_varuint32(1)
+    w.write_string("naturalregeneration").write_bool(False).write_varuint32(1).write_bool(False)
     w.write_u32_le(0)
     w.write_bool(False)  # experiments (count, previouslyToggled)
     w.write_bool(False)
@@ -89,7 +99,7 @@ def build_start_game(runtime_id, gamemode=None):
     w.write_string("")  # serverIdentifier, worldIdentifier, scenarioIdentifier (1.21.50)
 
     # --- rest of StartGame
-    w.write_string("minimal-level-id")  # level id
+    w.write_string("")  # level id (PocketMine sends an empty string here)
     w.write_string(config.SERVER_TITLE)  # world name
     w.write_string("")  # premium world template id
     w.write_bool(False)  # is trial
@@ -111,6 +121,6 @@ def build_start_game(runtime_id, gamemode=None):
     w.b += struct.pack("<Q", 0)  # block palette checksum
     w.write_uuid(uuid.UUID(int=0))  # world template id
     w.write_bool(False)  # client side chunk generation
-    w.write_bool(config.USE_BLOCK_HASHES and config.TERRAIN)  # block network ids are hashes
+    w.write_bool(config.USE_BLOCK_HASHES)  # block network ids are hashes (false -> canonical indices)
     w.write_bool(False)  # network permissions: disableClientSounds (false = client sounds on)
     return w.get()

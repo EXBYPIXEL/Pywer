@@ -5,14 +5,21 @@ from typing import Callable, Any
 
 
 class EventPriority(IntEnum):
-    """Execution priority levels for event handlers (runs 0 -> 5)."""
+    """Execution priority levels for event handlers.
 
-    LOWEST = 0
-    LOW = 1
-    NORMAL = 2
-    HIGH = 3
-    HIGHEST = 4
-    MONITOR = 5
+    Values match PocketMine/Bukkit exactly (``LOWEST = 5 ... MONITOR = 0``) and the
+    dispatcher iterates from the highest value to the lowest, so handlers still run
+    ``LOWEST -> LOW -> NORMAL -> HIGH -> HIGHEST -> MONITOR``. Matching the numeric
+    values means plugin code that compares priorities behaves the same here as it
+    does on PocketMine.
+    """
+
+    LOWEST = 5
+    LOW = 4
+    NORMAL = 3
+    HIGH = 2
+    HIGHEST = 1
+    MONITOR = 0
 
 
 class Cancellable:
@@ -57,20 +64,28 @@ class Listener:
 def listen(
     event_or_priority: Any = None,
     priority: EventPriority = EventPriority.NORMAL,
-    ignore_cancelled: bool = True,
+    handle_cancelled: bool = False,
+    ignore_cancelled: Any = None,
 ) -> Callable:
-    """Decorator to mark a method on a Listener class as an event handler."""
+    """Decorator to mark a method on a Listener class as an event handler.
+
+    ``handle_cancelled`` mirrors PocketMine: when True the handler still runs for an
+    event that has already been cancelled. ``ignore_cancelled`` is accepted as a
+    backwards-compatible alias with the opposite meaning.
+    """
     event_cls = None
     if isinstance(event_or_priority, type) and issubclass(event_or_priority, Event):
         event_cls = event_or_priority
     elif isinstance(event_or_priority, (EventPriority, int)):
         priority = EventPriority(event_or_priority)
+    if ignore_cancelled is not None:
+        handle_cancelled = not bool(ignore_cancelled)
 
     def decorator(fn: Callable) -> Callable:
         fn._listener_meta = {
             "event_cls": event_cls,
             "priority": EventPriority(priority),
-            "ignore_cancelled": bool(ignore_cancelled),
+            "handle_cancelled": bool(handle_cancelled),
         }
         return fn
 

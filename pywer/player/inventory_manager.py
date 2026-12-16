@@ -3,7 +3,7 @@
 
 from .inventory import item_tuple, MAX_STACK
 from .recipes import match_recipe
-from ..event import PlayerDropItemEvent
+from ..event import CraftItemEvent, PlayerDropItemEvent
 from ..event import manager as events
 from ..world.blocks import item_key_for_id
 
@@ -16,7 +16,11 @@ ACTION_DESTROY = 4
 ACTION_CONSUME = 5
 ACTION_CREATE_OUTPUT = 6
 ACTION_MINE_BLOCK = 11
+ACTION_CRAFTING_RECIPE = 12
+ACTION_CRAFTING_RECIPE_AUTO = 13
 ACTION_CREATIVE_CREATE = 14
+ACTION_CRAFTING_NON_IMPLEMENTED = 18
+ACTION_CRAFTING_RESULTS_DEPRECATED = 19
 
 
 class InventoryError(Exception):
@@ -115,7 +119,12 @@ class InventoryManager:
         # Only what actually reached the world is paid for: a plugin may veto one stack
         # of a multi-stack drop, and refunding the whole request would destroy the
         # stacks that were never spawned.
-        placed = self.session.srv.drop_item(self.session.feet(), key, count)
+        import math
+
+        yaw = math.radians(self.session.yaw)
+        fx, fy, fz = self.session.feet()
+        pos = (fx - math.sin(yaw) * 0.4, fy + 1.2, fz + math.cos(yaw) * 0.4)
+        placed = self.session.srv.drop_item(pos, key, count, motion=(0.0, 0.2, 0.0))
         if not placed:
             raise InventoryError("cannot drop item")
         lst[i] = item_tuple(item[0], item[1] - placed, item[2])
@@ -160,6 +169,15 @@ class InventoryManager:
         return None
 
     # -- entry point -------------------------------------------------------
+    def _crafting_inputs(self):
+        """The non-empty stacks currently sitting in the crafting grids."""
+        inputs = []
+        for name in ("crafting3x3", "crafting2x2"):
+            cont = self.session.containers.complex.get(name)
+            if cont:
+                inputs.extend(it for it in cont.items if it and it[0] != 0 and it[1] > 0)
+        return inputs
+
     def apply_request(self, request_id, actions):
         """Apply one request atomically. Returns set of changed (id(list), index) pairs."""
         all_lists = list(self.session.containers.items.values())
@@ -190,22 +208,46 @@ class InventoryManager:
                     _, count, src = act[:3]
                     self._check_stack_id((src[0], src[1]), src[2])
                     touched |= self._destroy(count, (src[0], src[1]))
-                elif typ == ACTION_CREATE_OUTPUT:
+                elif typ in (
+                    ACTION_CREATE_OUTPUT,
+                    ACTION_CRAFTING_RECIPE,
+                    ACTION_CRAFTING_RECIPE_AUTO,
+                ):
+                    reps = 1
+                    if typ in (ACTION_CRAFTING_RECIPE, ACTION_CRAFTING_RECIPE_AUTO) and len(act) >= 3:
+                        try:
+                            reps = max(1, int(act[2] or 1))
+                        except (TypeError, ValueError):
+                            reps = 1
                     res = self._evaluate_crafting(snapshot)
                     if res is None:
                         raise InventoryError("no matching recipe")
+                    if events.call(
+                        CraftItemEvent(self.session, self._crafting_inputs(), [res])
+                    ).is_cancelled:
+                        raise InventoryError("crafting cancelled by plugin")
                     out_cont = self.session.containers.complex["created_output"]
-                    out_cont.items[0] = item_tuple(res[0], res[1], res[2])
+                    out_cont.items[0] = item_tuple(res[0], min(MAX_STACK, res[1] * reps), res[2])
                     touched.add((id(out_cont.items), 0))
                 elif typ == ACTION_CREATIVE_CREATE:
                     if not self.session.gamemode_is_creative():
                         raise InventoryError("creative create not allowed in survival")
-                    item_id = act[1]
-                    count = act[2] if len(act) > 2 and act[2] > 0 else 64
+                    from ..data.registries import CREATIVE_ITEMS
+
+                    entry = CREATIVE_ITEMS.get(act[1])
                     out_cont = self.session.containers.complex["created_output"]
-                    out_cont.items[0] = item_tuple(item_id, count, 0)
+                    if entry is not None:
+                        out_cont.items[0] = item_tuple(entry[0], entry[1], entry[2], entry[3])
+                    else:
+                        out_cont.items[0] = item_tuple(act[1], 64, 0)
                     touched.add((id(out_cont.items), 0))
                 elif typ == ACTION_MINE_BLOCK:
+                    continue
+                elif typ in (
+                    ACTION_CRAFTING_NON_IMPLEMENTED,
+                    ACTION_CRAFTING_RESULTS_DEPRECATED,
+                ):
+                    # Deprecated crafting-result hints; PocketMine ignores them ("no obvious use").
                     continue
                 else:
                     raise InventoryError("unsupported action %d" % typ)

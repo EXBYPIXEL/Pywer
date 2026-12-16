@@ -73,41 +73,66 @@ def read_network_inventory_action(r):
     }
 
 
+def read_transaction_actions(r):
+    """CommonTypes::readList(NetworkInventoryAction::read)."""
+    return [read_network_inventory_action(r) for _ in range(r.read_varuint32())]
+
+
 def read_item_interaction_data(r):
-    """ItemInteractionData::read() - tail of PlayerAuthInputPacket when PERFORM_ITEM_INTERACTION is set."""
+    """ItemInteractionData::read (PlayerAuthInput PERFORM_ITEM_INTERACTION tail).
+
+    For protocol 766 this is the request id, the changed-slot hack, and then *only*
+    the inventory action list (``TransactionData::decodeAuthInput`` - it never reads the
+    UseItemTransactionData fields). The real block click for placement arrives as a
+    standalone InventoryTransactionPacket, not here.
+    """
     request_id = r.read_varint32()
     if request_id != 0:
-        for _ in range(r.read_varuint32()):  # InventoryTransactionChangedSlotsHack
+        for _ in range(r.read_varuint32()):
             r.read_u8()
             for _ in range(r.read_varuint32()):
                 r.read_u8()
-    r.read_varuint32()  # action count (UseItem always 0)
-    return read_use_item_transaction(r)
+    return {"request_id": request_id, "actions": read_transaction_actions(r)}
 
 
 def read_use_item_transaction(r):
-    """UseItemTransactionData::decodeData - CLICK_BLOCK here means block placement."""
-    action = r.read_varint32()
+    """UseItemTransactionData (standalone InventoryTransactionPacket path).
+
+    ``TransactionData::decodeTransaction`` reads the inventory action list first, then
+    ``decodeData``. Skipping the action list - as this used to - desynchronises every
+    following field, so the block position came out as garbage and placement failed.
+
+    Field layout is the protocol 766 (``< PROTOCOL_1_26_30``) variant:
+    actionType and triggerType are unsigned varints, the block position Y is unsigned,
+    face and hotbarSlot are signed varints, and there is no clientCooldownState.
+    """
+    actions = read_transaction_actions(r)
     return {
-        "action": action,
-        "trigger": r.read_u8(),
-        "pos": read_signed_block_pos(r),
-        "face": r.read_u8(),
+        "actions": actions,
+        "action": r.read_varuint32(),
+        "trigger": r.read_varuint32(),
+        "pos": read_block_pos(r),
+        "face": r.read_varint32(),
         "hotbar": r.read_varint32(),
         "item": read_item_stack_wrapper(r),
         "player_pos": read_vec3(r),
         "click_pos": read_vec3(r),
         "block_runtime_id": r.read_varuint32(),
-        "prediction": r.read_u8(),
-        "cooldown": r.read_u8(),
+        "prediction": r.read_varuint32(),
     }
 
 
 def read_use_item_on_entity_transaction(r):
-    """UseItemOnEntityTransactionData::decodeData - player vs entity attacks."""
+    """UseItemOnEntityTransactionData::decodeData - player vs entity attacks.
+
+    The inventory action list is read first (TransactionData::decodeTransaction), then
+    these fields; actionType is an unsigned varint for protocol 766.
+    """
+    actions = read_transaction_actions(r)
     return {
+        "actions": actions,
         "target_rid": r.read_varuint64(),
-        "action": r.read_varint32(),
+        "action": r.read_varuint32(),
         "hotbar": r.read_varint32(),
         "item": read_item_stack_wrapper(r),
         "player_pos": read_vec3(r),
@@ -116,9 +141,11 @@ def read_use_item_on_entity_transaction(r):
 
 
 def read_release_item_transaction(r):
-    """ReleaseItemTransactionData::decodeData."""
+    """ReleaseItemTransactionData::decodeData (bow release)."""
+    actions = read_transaction_actions(r)
     return {
-        "action": r.read_varint32(),
+        "actions": actions,
+        "action": r.read_varuint32(),
         "hotbar": r.read_varint32(),
         "item": read_item_stack_wrapper(r),
         "head_pos": read_vec3(r),
