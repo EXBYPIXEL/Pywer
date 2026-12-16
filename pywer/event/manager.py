@@ -21,15 +21,23 @@ class EventManager:
         event_cls: Type[Event],
         handler: Callable[[Any], None],
         priority: EventPriority = EventPriority.NORMAL,
-        ignore_cancelled: bool = True,
+        handle_cancelled: bool = False,
         plugin: Any = None,
+        ignore_cancelled: Any = None,
     ) -> Callable:
-        """Subscribes a functional callback to an event type."""
+        """Subscribes a functional callback to an event type.
+
+        ``handle_cancelled`` follows PocketMine: a handler only runs after the event
+        was cancelled if it opted in. ``ignore_cancelled`` is a legacy alias with the
+        inverted meaning.
+        """
+        if ignore_cancelled is not None:
+            handle_cancelled = not bool(ignore_cancelled)
         priority = EventPriority(priority)
         entries = self._handlers.setdefault(event_cls, [])
-        entries.append((priority, bool(ignore_cancelled), handler, plugin))
-        # Keep sorted ascending by priority (0=LOWEST ... 5=MONITOR)
-        entries.sort(key=lambda item: int(item[0]))
+        entries.append((priority, bool(handle_cancelled), handler, plugin))
+        # Highest numeric priority first, i.e. LOWEST -> ... -> MONITOR.
+        entries.sort(key=lambda item: -int(item[0]))
         return handler
 
     def register_listener(
@@ -54,11 +62,14 @@ class EventManager:
                 event_cls = self._infer_event_cls(val, name)
 
             if event_cls is not None and issubclass(event_cls, Event):
+                handle_cancelled = meta.get("handle_cancelled")
+                if handle_cancelled is None and "ignore_cancelled" in meta:
+                    handle_cancelled = not meta["ignore_cancelled"]
                 self.subscribe(
                     event_cls,
                     val,
                     priority=meta.get("priority", EventPriority.NORMAL),
-                    ignore_cancelled=meta.get("ignore_cancelled", True),
+                    handle_cancelled=bool(handle_cancelled),
                     plugin=plugin,
                 )
                 registered_count += 1
@@ -110,6 +121,18 @@ class EventManager:
                 stack.append(sub)
         return result
 
+    def has_handlers(self, event_cls: Type[Event]) -> bool:
+        """Whether any listener (on this class or an ancestor) is registered.
+
+        Mirrors PocketMine's ``Event::hasHandlers()``. High-frequency events such as
+        PlayerMoveEvent use this so an event object is only built on the hot path
+        when something actually listens for it.
+        """
+        for cls in event_cls.__mro__:
+            if self._handlers.get(cls):
+                return True
+        return False
+
     def unregister_by_plugin(self, plugin: Any) -> int:
         """Detaches all handlers registered by the specified plugin."""
         removed = 0
@@ -136,16 +159,16 @@ class EventManager:
         if not matching_handlers:
             return event
 
-        # Sort combined handlers by priority (0=LOWEST to 5=MONITOR)
-        matching_handlers.sort(key=lambda item: int(item[0]))
+        # Sort combined handlers by priority, highest value first (LOWEST -> MONITOR)
+        matching_handlers.sort(key=lambda item: -int(item[0]))
 
         is_cancellable = isinstance(event, Cancellable)
 
-        for priority, ignore_cancelled, handler, plugin in matching_handlers:
-            if is_cancellable and event.is_cancelled:
-                # MONITOR priority always executes; other handlers skip if ignore_cancelled is True
-                if priority != EventPriority.MONITOR and ignore_cancelled:
-                    continue
+        for priority, handle_cancelled, handler, plugin in matching_handlers:
+            if is_cancellable and event.is_cancelled and not handle_cancelled:
+                # PocketMine: once cancelled, only listeners that opted into
+                # cancelled events (handle_cancelled) still run.
+                continue
 
             try:
                 handler(event)

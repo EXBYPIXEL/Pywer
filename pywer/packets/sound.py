@@ -20,7 +20,7 @@ def build_play_sound(sound_name, pos, volume=1.0, pitch=1.0):
     return w.get()
 
 
-def build_level_sound_event(sound_id, pos, extra_data=-1, entity_type=":", disable_relative_volume=False):
+def build_level_sound_event(sound_id, pos, extra_data=-1, entity_type="", disable_relative_volume=False):
     """LevelSoundEventPacket (protocol 766): numeric sound id, position, extra data, entity type."""
     w = ByteWriter()
     w.write_varuint32(sound_id)

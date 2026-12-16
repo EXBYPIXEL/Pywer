@@ -17,13 +17,30 @@ from ..event import (
     BlockBreakEvent,
     BlockInteractEvent,
     BlockPlaceEvent,
+    DataPacketDecodeEvent,
+    DataPacketReceiveEvent,
+    DataPacketSendEvent,
     EntityDamageByEntityEvent,
     EntityDamageEvent,
+    EntityRegainHealthEvent,
+    InventoryCloseEvent,
+    InventoryOpenEvent,
+    InventoryTransactionEvent,
     PlayerChatEvent,
     PlayerCommandPreprocessEvent,
     PlayerDeathEvent,
     PlayerInteractEvent,
+    PlayerItemHeldEvent,
+    PlayerJumpEvent,
+    PlayerMissSwingEvent,
+    PlayerMoveEvent,
+    PlayerPreLoginEvent,
     PlayerRespawnEvent,
+    PlayerToggleFlightEvent,
+    PlayerToggleGlideEvent,
+    PlayerToggleSneakEvent,
+    PlayerToggleSprintEvent,
+    PlayerToggleSwimEvent,
 )
 from ..event import manager as events
 from ..log import dbg, log
@@ -42,20 +59,32 @@ from ..packets.entity import (
     build_move_player,
     build_set_actor_motion,
     build_update_attributes,
+    xp_to_next,
 )
+from ..packets.effect import EFFECT_ADD, EFFECT_REMOVE, build_mob_effect
+from . import effects as effect_types
 from ..packets.metadata import build_set_actor_data, entity_flags
 from ..packets.skin import build_skin
 from ..packets.sound import build_level_sound_event, build_play_sound
 from ..packets.start_game import build_start_game
+from ..packets.spawn import build_set_spawn_position
+from ..packets.player_list import build_player_list_add
 from ..packets.text import build_text, sanitize_chat
 from ..protocol.auth_input import flag_set, parse_auth_input, resolve_on_off
 from ..protocol.flags import (
     BA_ABORT_BREAK,
     BA_CONTINUE_DESTROY_BLOCK,
     BA_CRACK_BREAK,
+    BA_CREATIVE_PLAYER_DESTROY_BLOCK,
+    BA_GET_UPDATED_BLOCK,
+    BA_INTERACT_BLOCK,
     BA_PREDICT_DESTROY_BLOCK,
     BA_START_BREAK,
+    BA_START_ITEM_USE_ON,
+    BA_START_SLEEPING,
     BA_STOP_BREAK,
+    BA_STOP_ITEM_USE_ON,
+    BA_STOP_SLEEPING,
     F_HANDLED_TELEPORT,
     F_MISSED_SWING,
     F_SNEAKING,
@@ -89,6 +118,7 @@ from ..protocol.inventory import (
     UI_OFFHAND,
     UI_SPACE_IDS,
     WINDOW_CONTAINER,
+    WINDOW_FURNACE,
     WINDOW_INVENTORY,
     WINDOW_WORKBENCH,
     build_container_close,
@@ -113,14 +143,18 @@ from ..protocol.packet_ids import (
     PID_ACTOR_IDS,
     PID_ANIMATE,
     PID_AUTH_INPUT,
+    PID_AVAILABLE_COMMANDS,
     PID_BIOME_DEFS,
+    PID_BLOCK_PICK_REQUEST,
     PID_C2S_HANDSHAKE,
     PID_CACHE_STATUS,
     PID_CHUNK,
+    PID_COMMAND_REQUEST,
     PID_CONTAINER_CLOSE,
     PID_CONTAINER_OPEN,
     PID_CRAFTING_DATA,
     PID_CREATIVE,
+    PID_DISCONNECT,
     PID_INITIALIZED,
     PID_INTERACT,
     PID_INVENTORY_CONTENT,
@@ -142,6 +176,7 @@ from ..protocol.packet_ids import (
     PID_PLAY_STATUS,
     PID_PLAYER_ACTION,
     PID_PLAYER_HOTBAR,
+    PID_PLAYER_LIST,
     PID_PUBLISHER,
     PID_RADIUS_UPDATED,
     PID_REQ_RADIUS,
@@ -149,21 +184,30 @@ from ..protocol.packet_ids import (
     PID_S2C_HANDSHAKE,
     PID_SET_ACTOR_DATA,
     PID_SET_ACTOR_MOTION,
+    PID_SET_COMMANDS_ENABLED,
+    PID_SET_DIFFICULTY,
+    PID_SET_PLAYER_GAME_TYPE,
+    PID_SET_SPAWN_POSITION,
     PID_SET_TIME,
     PID_START_GAME,
     PID_TEXT,
     PID_UPDATE_ABILITIES,
     PID_UPDATE_ADVENTURE_SETTINGS,
     PID_UPDATE_ATTRIBUTES,
+    PID_UPDATE_BLOCK,
+    PID_MOB_EFFECT,
     PLAY_FAILED_CLIENT,
     PLAY_FAILED_SERVER,
     PLAY_LOGIN_SUCCESS,
+    SOUND_BREAK_EVENT,
     SOUND_HIT,
+    SOUND_PLACE_EVENT,
 )
 from ..protocol.transaction import (
     ACTION_ATTACK,
     ACTION_CLICK_BLOCK,
     ACTION_CLICK_AIR,
+    TX_NORMAL,
     TX_USE_ITEM,
     TX_USE_ITEM_ON_ENTITY,
     TX_RELEASE_ITEM,
@@ -184,7 +228,7 @@ from ..world.blocks import (
     item_key_for_id,
     item_key_from_id,
 )
-from ..world.chunk import build_chunk
+from ..world.chunk import build_chunk, build_update_block
 from ..world.query import get_block, is_solid
 from ..world.terrain import SPAWN
 
@@ -199,7 +243,7 @@ from .containers import (
     ContainerRegistry,
     UI_CREATED_OUTPUT_SLOT,
 )
-from .inventory import ITEM_AIR, add_item, item_tuple
+from .inventory import ITEM_AIR, add_item, item_nbt, item_tuple
 from .inventory_manager import ACTION_MINE_BLOCK, InventoryError, InventoryManager
 from .movement import (
     ALLOW_FLIGHT,
@@ -217,6 +261,138 @@ from .prediction import PredictionTracker
 
 ANIMATE_ACTION_HURT = 2  # ActorEvent::HURT_ANIMATION / AnimatePacket::ACTION_HURT
 ANIMATE_ACTION_SWING = 1  # AnimatePacket::ACTION_SWING_ARM
+
+# Experience dropped by ores when mined (vanilla values, by block key).
+BLOCK_XP = {
+    "coal_ore": 1, "deepslate_coal_ore": 1,
+    "diamond_ore": 7, "deepslate_diamond_ore": 7,
+    "emerald_ore": 7, "deepslate_emerald_ore": 7,
+    "redstone_ore": 3, "lit_redstone_ore": 3, "deepslate_redstone_ore": 3,
+    "lapis_ore": 3, "deepslate_lapis_ore": 3,
+    "nether_quartz_ore": 3, "nether_gold_ore": 3,
+}
+
+# Edible items: runtime id -> (hunger restored, saturation restored).
+from ..data.item_table import ITEM_TABLE as _ITEM_TABLE
+
+_ITEM_ID_BY_NAME = {name: rid for name, rid, cb in _ITEM_TABLE}
+_FOOD_NAMES = {
+    "minecraft:apple": (4, 2.4), "minecraft:golden_apple": (4, 9.6),
+    "minecraft:enchanted_golden_apple": (4, 9.6), "minecraft:bread": (5, 6.0),
+    "minecraft:cooked_beef": (8, 12.8), "minecraft:beef": (3, 1.8),
+    "minecraft:cooked_porkchop": (8, 12.8), "minecraft:porkchop": (3, 1.8),
+    "minecraft:cooked_chicken": (6, 7.2), "minecraft:chicken": (2, 1.2),
+    "minecraft:cooked_mutton": (6, 9.6), "minecraft:mutton": (2, 1.2),
+    "minecraft:cooked_rabbit": (5, 6.0), "minecraft:rabbit": (3, 1.8),
+    "minecraft:cooked_cod": (5, 6.0), "minecraft:cod": (2, 0.4),
+    "minecraft:cooked_salmon": (6, 9.6), "minecraft:salmon": (2, 0.4),
+    "minecraft:carrot": (3, 3.6), "minecraft:golden_carrot": (6, 14.4),
+    "minecraft:baked_potato": (5, 6.0), "minecraft:potato": (1, 0.6),
+    "minecraft:beetroot": (1, 1.2), "minecraft:beetroot_soup": (6, 7.2),
+    "minecraft:mushroom_stew": (6, 7.2), "minecraft:rabbit_stew": (10, 12.0),
+    "minecraft:suspicious_stew": (6, 7.2), "minecraft:melon_slice": (2, 1.2),
+    "minecraft:sweet_berries": (2, 0.4), "minecraft:glow_berries": (2, 0.4),
+    "minecraft:chorus_fruit": (4, 2.4), "minecraft:poisonous_potato": (2, 1.2),
+    "minecraft:cookie": (2, 0.4),
+}
+FOOD = {
+    _ITEM_ID_BY_NAME[n]: v for n, v in _FOOD_NAMES.items() if n in _ITEM_ID_BY_NAME
+}
+ALWAYS_EDIBLE = {
+    _ITEM_ID_BY_NAME[n]
+    for n in ("minecraft:golden_apple", "minecraft:enchanted_golden_apple", "minecraft:chorus_fruit")
+    if n in _ITEM_ID_BY_NAME
+}
+
+# Armor points per piece (helmet, chest, legs, boots by material).
+_ARMOR_NAMES = {
+    "minecraft:leather_helmet": 1, "minecraft:leather_chestplate": 3, "minecraft:leather_leggings": 2, "minecraft:leather_boots": 1,
+    "minecraft:chainmail_helmet": 2, "minecraft:chainmail_chestplate": 5, "minecraft:chainmail_leggings": 4, "minecraft:chainmail_boots": 1,
+    "minecraft:iron_helmet": 2, "minecraft:iron_chestplate": 6, "minecraft:iron_leggings": 5, "minecraft:iron_boots": 2,
+    "minecraft:golden_helmet": 2, "minecraft:golden_chestplate": 5, "minecraft:golden_leggings": 3, "minecraft:golden_boots": 1,
+    "minecraft:diamond_helmet": 3, "minecraft:diamond_chestplate": 8, "minecraft:diamond_leggings": 6, "minecraft:diamond_boots": 3,
+    "minecraft:netherite_helmet": 3, "minecraft:netherite_chestplate": 8, "minecraft:netherite_leggings": 6, "minecraft:netherite_boots": 3,
+    "minecraft:turtle_helmet": 2,
+}
+POTION_IDS = frozenset(
+    _ITEM_ID_BY_NAME[n]
+    for n in ("minecraft:potion", "minecraft:splash_potion", "minecraft:lingering_potion")
+    if n in _ITEM_ID_BY_NAME
+)
+
+# Potion keyword -> (effect id, duration ticks, amplifier); longest keywords first.
+_POTION_EFFECTS = [
+    ("instant_damage", (effect_types.INSTANT_DAMAGE, 1, 0)),
+    ("instant_health", (effect_types.INSTANT_HEALTH, 1, 0)),
+    ("fire_resistance", (effect_types.FIRE_RESISTANCE, 3600, 0)),
+    ("water_breathing", (effect_types.WATER_BREATHING, 3600, 0)),
+    ("mining_fatigue", (effect_types.MINING_FATIGUE, 1800, 0)),
+    ("night_vision", (effect_types.NIGHT_VISION, 3600, 0)),
+    ("regeneration", (effect_types.REGENERATION, 900, 0)),
+    ("jump_boost", (effect_types.JUMP_BOOST, 3600, 0)),
+    ("absorption", (effect_types.ABSORPTION, 3600, 0)),
+    ("invisibility", (effect_types.INVISIBILITY, 3600, 0)),
+    ("resistance", (effect_types.RESISTANCE, 3600, 0)),
+    ("slowness", (effect_types.SLOWNESS, 1800, 0)),
+    ("weakness", (effect_types.WEAKNESS, 1800, 0)),
+    ("strength", (effect_types.STRENGTH, 3600, 0)),
+    ("swiftness", (effect_types.SPEED, 3600, 0)),
+    ("harming", (effect_types.INSTANT_DAMAGE, 1, 0)),
+    ("healing", (effect_types.INSTANT_HEALTH, 1, 0)),
+    ("leaping", (effect_types.JUMP_BOOST, 3600, 0)),
+    ("poison", (effect_types.POISON, 900, 0)),
+    ("wither", (effect_types.WITHER, 800, 0)),
+    ("speed", (effect_types.SPEED, 3600, 0)),
+    ("haste", (effect_types.HASTE, 3600, 0)),
+    ("nausea", (effect_types.NAUSEA, 900, 0)),
+]
+
+
+def _potion_effect(nbt):
+    if not nbt:
+        return None
+    for keyword, effect in _POTION_EFFECTS:
+        if keyword.encode() in nbt:
+            return effect
+    return None
+
+
+# Legacy potion metadata fallback (when the item carries no "Potion" NBT).
+_LEGACY_POTION_META = {
+    1: (effect_types.SPEED, 3600, 0), 2: (effect_types.SLOWNESS, 1800, 0),
+    3: (effect_types.STRENGTH, 3600, 0), 4: (effect_types.INSTANT_HEALTH, 1, 0),
+    5: (effect_types.INSTANT_DAMAGE, 1, 0), 6: (effect_types.JUMP_BOOST, 3600, 0),
+    7: (effect_types.NAUSEA, 900, 0), 8: (effect_types.REGENERATION, 900, 0),
+    9: (effect_types.RESISTANCE, 3600, 0), 10: (effect_types.FIRE_RESISTANCE, 3600, 0),
+    11: (effect_types.WATER_BREATHING, 3600, 0), 12: (effect_types.INVISIBILITY, 3600, 0),
+    13: (effect_types.NIGHT_VISION, 3600, 0), 14: (effect_types.POISON, 900, 0),
+    15: (effect_types.WITHER, 800, 0), 16: (effect_types.ABSORPTION, 3600, 0),
+    17: (effect_types.WEAKNESS, 1800, 0), 18: (effect_types.HASTE, 3600, 0),
+    19: (effect_types.MINING_FATIGUE, 1800, 0),
+}
+
+
+ARMOR_POINTS = {
+    _ITEM_ID_BY_NAME[n]: p for n, p in _ARMOR_NAMES.items() if n in _ITEM_ID_BY_NAME
+}
+
+# Melee attack damage of the held item (vanilla totals, fist = 1).
+_WEAPON_DAMAGE = {
+    "minecraft:wooden_sword": 4, "minecraft:golden_sword": 4, "minecraft:stone_sword": 5,
+    "minecraft:iron_sword": 6, "minecraft:diamond_sword": 7, "minecraft:netherite_sword": 8,
+    "minecraft:wooden_axe": 7, "minecraft:golden_axe": 7, "minecraft:stone_axe": 9,
+    "minecraft:iron_axe": 9, "minecraft:diamond_axe": 9, "minecraft:netherite_axe": 10,
+    "minecraft:wooden_pickaxe": 2, "minecraft:stone_pickaxe": 3, "minecraft:iron_pickaxe": 4,
+    "minecraft:diamond_pickaxe": 5, "minecraft:netherite_pickaxe": 6,
+    "minecraft:wooden_shovel": 2, "minecraft:stone_shovel": 3, "minecraft:iron_shovel": 4,
+    "minecraft:diamond_shovel": 5, "minecraft:netherite_shovel": 6,
+    "minecraft:wooden_hoe": 1, "minecraft:stone_hoe": 1, "minecraft:iron_hoe": 1,
+    "minecraft:diamond_hoe": 1, "minecraft:netherite_hoe": 1,
+    "minecraft:trident": 9, "minecraft:mace": 6,
+}
+WEAPON_DAMAGE = {
+    _ITEM_ID_BY_NAME[n]: d for n, d in _WEAPON_DAMAGE.items() if n in _ITEM_ID_BY_NAME
+}
 
 BLOCK_ACTION_NAMES = {
     BA_START_BREAK: "START_BREAK",
@@ -330,6 +506,7 @@ class Session:
         self.center = None
         self.radius = 0
         self.sneaking = False
+        self.sneak_pressed = False
         self.sprinting = False
         self.swimming = False
         self.gliding = False
@@ -360,6 +537,9 @@ class Session:
         self.break_started = 0.0
         self.break_last = 0.0
         self.break_face = 0
+        # Player::lastBlockAttacked - used to ignore a duplicate START/CONTINUE for the block
+        # the client is already destroying (it sends CONTINUE right before PREDICT_DESTROY).
+        self.last_block_attacked = None
         self.break_progress = 0.0
         self.break_input = 0.0
         self.break_speed = 0.0
@@ -395,6 +575,15 @@ class Session:
         self.motion = (0.0, 0.0, 0.0)
         self.health = 20.0
         self.max_health = 20.0
+        self.hunger = 20.0
+        self.saturation = 5.0
+        self.exhaustion = 0.0
+        self.food_tick_timer = 0
+        self.absorption = 0.0
+        self.fire_ticks = 0
+        self.air = 300
+        self.env_tick = 0
+        self.effects = {}
         self.attack_time = 0
         self.hurt_time = 0
         self.dead = False
@@ -408,6 +597,7 @@ class Session:
         self.container_id = CONTAINER_ID_FIRST
         self.inventory_revision = 1
         self.gamemode = config.GAMEMODE if config.GAMEMODE in config.VALID_GAMEMODES else 0
+        self.is_op = False
         self.experience = 0
         self.experience_level = 0
         self.inv_manager = InventoryManager(self)
@@ -466,9 +656,13 @@ class Session:
             "max_health": self.max_health,
             "experience": self.experience,
             "experience_level": self.experience_level,
+            "hunger": self.hunger,
+            "saturation": self.saturation,
+            "exhaustion": self.exhaustion,
             "selected_slot": self.selected_slot,
             "inventory": [list(i) for i in self.inventory],
             "allow_flight": bool(self.allow_flight),
+            "is_op": bool(self.is_op),
             "saved_at": int(time.time()),
         }
 
@@ -494,14 +688,25 @@ class Session:
                 except (TypeError, ValueError):
                     pass
         self.restore_gamemode(data)
+        if "is_op" in data:
+            self.is_op = bool(data["is_op"])
         if isinstance(data.get("health"), (int, float)):
             self.health = max(0.0, min(self.max_health, float(data["health"])))
+        if isinstance(data.get("hunger"), (int, float)):
+            self.hunger = max(0.0, min(20.0, float(data["hunger"])))
+        if isinstance(data.get("saturation"), (int, float)):
+            self.saturation = max(0.0, min(20.0, float(data["saturation"])))
+        if isinstance(data.get("exhaustion"), (int, float)):
+            self.exhaustion = max(0.0, min(5.0, float(data["exhaustion"])))
         inv = data.get("inventory")
         if isinstance(inv, list) and inv:
             for i, item in enumerate(inv[: len(self.inventory)]):
                 try:
-                    item_id, count, meta = (list(item) + [0, 0])[:3]
-                    self.inventory[i] = item_tuple(int(item_id), int(count), int(meta))
+                    parts = (list(item) + [0, 0, b""])[:4]
+                    nbt = parts[3] if isinstance(parts[3], (bytes, bytearray)) else b""
+                    self.inventory[i] = item_tuple(
+                        int(parts[0]), int(parts[1]), int(parts[2]), bytes(nbt)
+                    )
                 except (TypeError, ValueError):
                     pass
         return True
@@ -521,21 +726,28 @@ class Session:
         self.sync_complex_containers()
 
     def sync_complex_containers(self):
-        """PocketMine syncs complex inventories as per-slot InventorySlotPackets under
-        ContainerIds::UI, with the core slot translated to its UIInventorySlotOffset.
+        """PocketMine syncs only the player's permanent UI containers - the cursor (slot 0)
+        and the 2x2 crafting grid (slots 28-31) - as per-slot InventorySlotPackets under
+        ContainerIds::UI. The 3x3 grid and the crafting output slot only exist while a
+        crafting table is open; syncing them into the player's UI container sends slot
+        indices the inventory UI does not have, which crashes it with std::out_of_range.
         """
-        for _name, entry, core in self.containers.complex_entries():
-            net = entry.map_core_to_net(core)
-            if net is None:
+        for name in ("cursor", "crafting2x2"):
+            entry = self.containers.complex.get(name)
+            if entry is None:
                 continue
-            item = entry.items[core]
-            info = self.predictions.track_item_stack("ui:%d" % net, core, item, None)
-            self.send_packet(
-                PID_INVENTORY_SLOT,
-                build_inventory_slot(
-                    CONTAINER_UI, net, item, self._container_name(), info.stack_id
-                ),
-            )
+            for core in range(len(entry.items)):
+                net = entry.map_core_to_net(core)
+                if net is None:
+                    continue
+                item = entry.items[core]
+                info = self.predictions.track_item_stack("ui:%d" % net, core, item, None)
+                self.send_packet(
+                    PID_INVENTORY_SLOT,
+                    build_inventory_slot(
+                        CONTAINER_UI, net, item, self._container_name(), info.stack_id
+                    ),
+                )
 
     def sync_container(self, container_id, window=None):
         items = self.containers.get(container_id)
@@ -597,6 +809,24 @@ class Session:
             if 0 <= slot < len(self.inventory):
                 self.sync_slot(CONTAINER_INVENTORY, slot)
 
+    def _resend_inventory_contents(self, window):
+        """Send the inventory contents under `window` using the already-tracked stack ids.
+
+        Unlike sync_container, this never mints new stack ids - the client must keep the ids
+        it was last told about, or every later ItemStackRequest fails matchItemStack.
+        """
+        items = self.containers.get(CONTAINER_INVENTORY)
+        if items is None:
+            return
+        ids = {}
+        for slot in range(len(items)):
+            info = self.predictions.info(CONTAINER_INVENTORY, slot)
+            ids[slot] = info.stack_id if info else 0
+        self.send_packet(
+            PID_INVENTORY_CONTENT,
+            build_inventory_content(window, items, self._container_name(), ids),
+        )
+
     def canonical_container(self, cid):
         """Map any network container id onto the container that actually owns the slots.
 
@@ -641,6 +871,10 @@ class Session:
             chest_items = self.srv.chests.get(self.open_window_pos)
             if chest_items is not None and 0 <= slot < len(chest_items):
                 return (cid, chest_items, slot)
+        if self.open_window and self.open_window_type == WINDOW_FURNACE and cid == self.open_window_id:
+            furnace = self.srv.furnaces.get(self.open_window_pos)
+            if furnace is not None and 0 <= slot < len(furnace["items"]):
+                return ("furnace:%d" % self.open_window_pos, furnace["items"], slot)
         cont = self.containers.get(cid)
         if cont is not None:
             if cid == CONTAINER_OFFHAND:
@@ -710,6 +944,15 @@ class Session:
         """
         for request_id, actions in requests:
             self.current_request_id = request_id
+            dbg("Inventory", "stack request %d actions=%r" % (request_id, [a[0] for a in actions]))
+            if events.call(InventoryTransactionEvent(self, actions, request_id)).is_cancelled:
+                dbg("Inventory", "stack request %d cancelled by plugin" % request_id)
+                self.send_packet(
+                    PID_ITEM_STACK_RESPONSE, build_stack_response_error(request_id)
+                )
+                self.sync_inventory()
+                self.current_request_id = None
+                continue
             try:
                 touched = self.inv_manager.apply_request(request_id, actions)
             except InventoryError as e:
@@ -818,6 +1061,32 @@ class Session:
 
     # ---- bedrock send
     def send_packets(self, pkts):
+        ev = events.call(DataPacketSendEvent(self.srv, self, pkts))
+        if ev.is_cancelled:
+            return
+        pkts = ev.packets
+        if config.DEBUG_PACKETS:
+            for p in pkts:
+                try:
+                    spid = ByteReader(p).read_varuint32() & 0x3FF
+                    if spid == PID_CHUNK:
+                        # Chunks are huge and already known-good; log the id only.
+                        dbg("Bedrock", "SEND %s" % packet_name(spid))
+                    else:
+                        # Full hex (not dbg's 48-byte preview) so a client crash can be
+                        # reproduced byte-for-byte from the log.
+                        cap = 40000
+                        shown = p if len(p) <= cap else p[:cap]
+                        suffix = (
+                            "...(truncated %d)" % (len(p) - cap) if len(p) > cap else ""
+                        )
+                        print(
+                            "[DEBUG] [Bedrock] SEND %s (id %d) len=%d %s%s"
+                            % (packet_name(spid), spid, len(p), shown.hex(), suffix),
+                            flush=True,
+                        )
+                except Exception:
+                    pass
         w = ByteWriter()
         for p in pkts:
             w.write_varuint32(len(p))
@@ -841,6 +1110,26 @@ class Session:
 
     def play_status(self, status):
         self.send_packet(PID_PLAY_STATUS, struct.pack(">i", status))
+
+    def disconnect(self, message="", reason=0):
+        """Session::disconnect - send a DisconnectPacket then close the transport.
+
+        Protocol 766's DisconnectPacket carries ``reason`` (varint), a skip-message
+        flag, and the raw + filtered message strings. Mirrors PocketMine, which
+        disconnects with a screen message instead of silently dropping the socket.
+        """
+        if self.state == "CLOSED":
+            return
+        w = ByteWriter()
+        w.write_varint32(int(reason))
+        w.write_bool(False)
+        w.write_string(str(message))
+        w.write_string(str(message))
+        try:
+            self.send_packet(PID_DISCONNECT, w.get())
+        except Exception as e:
+            dbg("Bedrock", "could not send disconnect packet: %r" % e)
+        self._close_for("disconnected: %s" % (message or "no reason"))
 
     # ---- receive
     def on_datagram(self, data):
@@ -983,6 +1272,9 @@ class Session:
         if self.spawned:
             self.process_movement(now)
             self.tick_break(now)
+            self.tick_hunger()
+            self.tick_environment()
+            self.tick_effects()
             self.stream_chunks()
             # InventoryManager::flushPendingUpdates - the corrections collected while handling
             # requests/transactions are only actually sent once per tick.
@@ -1136,267 +1428,432 @@ class Session:
             except Exception as e:
                 log("Bedrock", "packet handler error: %r" % e)
 
+    # PocketMine dispatches packets through a handler object whose methods are keyed by
+    # packet type. Pywer keeps a pid -> method whitelist instead of an if/elif chain, so
+    # unhandled packets are dropped without ever being decoded and every handler has one
+    # obvious home. Mirrors PacketHandlerInspector's whitelist.
+    PACKET_HANDLERS = {
+        PID_REQUEST_NETWORK_SETTINGS: "_handle_request_network_settings",
+        PID_LOGIN: "_handle_login",
+        PID_C2S_HANDSHAKE: "_handle_handshake",
+        PID_CACHE_STATUS: "_handle_cache_status",
+        PID_PACK_RESPONSE: "_handle_pack_response",
+        PID_MOB_EQUIPMENT: "_handle_mob_equipment",
+        PID_ITEM_STACK_REQUEST: "_handle_item_stack_request",
+        PID_INVENTORY_TRANSACTION: "_handle_inventory_transaction",
+        PID_REQ_RADIUS: "_handle_req_radius",
+        PID_INITIALIZED: "_handle_initialized",
+        PID_CONTAINER_CLOSE: "_handle_container_close",
+        PID_INTERACT: "_handle_interact",
+        PID_PLAYER_ACTION: "_handle_player_action",
+        PID_AUTH_INPUT: "_handle_auth_input",
+        PID_TEXT: "_handle_text",
+        PID_COMMAND_REQUEST: "_handle_command_request",
+        PID_ANIMATE: "_handle_animate",
+        PID_BLOCK_PICK_REQUEST: "_handle_block_pick_request",
+        PID_SET_PLAYER_GAME_TYPE: "_handle_set_player_game_type",
+    }
+
     def on_packet(self, pid, body):
         if config.DEBUG_PACKETS and pid != PID_AUTH_INPUT:
             dbg("Bedrock", "packet id=%d" % pid, body)
-        if pid == PID_REQUEST_NETWORK_SETTINGS:
-            proto = struct.unpack(">i", body[:4])[0]
-            log("Bedrock", "NetworkSettings requested (client protocol %d)" % proto)
-            if proto != config.PROTOCOL:
-                self.play_status(
-                    PLAY_FAILED_CLIENT if proto < config.PROTOCOL else PLAY_FAILED_SERVER
-                )
-                log("Bedrock", "protocol mismatch, rejected")
-                return
-            w = ByteWriter()
-            w.write_u16_le(config.COMPRESSION_THRESHOLD).write_u16_le(0)  # 0 = zlib
-            w.write_bool(False).write_u8(0).write_float(0.0)
-            self.send_packet(PID_NETWORK_SETTINGS, w.get())
-            self.compress = True
-            self.state = "WAIT_LOGIN"
-        elif pid == PID_LOGIN:
-            info = parse_login(body)
-            self.player = info
+        if events.call(DataPacketReceiveEvent(self.srv, self, pid, body)).is_cancelled:
+            return
+        handler_name = self.PACKET_HANDLERS.get(pid)
+        if handler_name is None:
+            self._on_unknown_packet(pid, body)
+            return
+        getattr(self, handler_name)(body)
+
+    def _on_unknown_packet(self, pid, body):
+        # DataPacketDecodeEvent is the hook for packets the session would otherwise
+        # discard, exactly as in PocketMine's NetworkSession.
+        events.call(DataPacketDecodeEvent(self.srv, self, pid, body))
+        if pid not in self.seen_unknown:
+            self.seen_unknown.add(pid)
+            log("Bedrock", "ignored %s (id %d)" % (packet_name(pid), pid))
+
+    def _handle_request_network_settings(self, body):
+        proto = struct.unpack(">i", body[:4])[0]
+        log("Bedrock", "NetworkSettings requested (client protocol %d)" % proto)
+        if proto != config.PROTOCOL:
+            self.play_status(
+                PLAY_FAILED_CLIENT if proto < config.PROTOCOL else PLAY_FAILED_SERVER
+            )
+            log("Bedrock", "protocol mismatch, rejected")
+            return
+        w = ByteWriter()
+        w.write_u16_le(config.COMPRESSION_THRESHOLD).write_u16_le(0)  # 0 = zlib
+        w.write_bool(False).write_u8(0).write_float(0.0)
+        self.send_packet(PID_NETWORK_SETTINGS, w.get())
+        self.compress = True
+        self.state = "WAIT_LOGIN"
+
+    def _handle_login(self, body):
+        info = parse_login(body)
+        self.player = info
+        log(
+            "Login",
+            "Login received: name=%s protocol=%s"
+            % (info["name"], info["protocol"]),
+        )
+        if info["protocol"] != config.PROTOCOL:
+            self.play_status(
+                PLAY_FAILED_CLIENT
+                if info["protocol"] < config.PROTOCOL
+                else PLAY_FAILED_SERVER
+            )
+            return
+        info["uuid"] = uuid.uuid5(uuid.NAMESPACE_DNS, "offline:" + info["name"])
+        self.xuid = info.get("proxy_xuid") or info.get("xuid") or ""
+        self.real_ip = info.get("proxy_ip") if config.PROXY_MODE else None
+        if config.PROXY_MODE:
             log(
                 "Login",
-                "Login received: name=%s protocol=%s"
-                % (info["name"], info["protocol"]),
+                "via proxy: real ip=%s xuid=%s" % (self.real_ip or "?", self.xuid or "?"),
             )
-            if info["protocol"] != config.PROTOCOL:
-                self.play_status(
-                    PLAY_FAILED_CLIENT
-                    if info["protocol"] < config.PROTOCOL
-                    else PLAY_FAILED_SERVER
-                )
-                return
-            info["uuid"] = uuid.uuid5(uuid.NAMESPACE_DNS, "offline:" + info["name"])
-            self.xuid = info.get("proxy_xuid") or info.get("xuid") or ""
-            self.real_ip = info.get("proxy_ip") if config.PROXY_MODE else None
-            if config.PROXY_MODE:
-                log(
-                    "Login",
-                    "via proxy: real ip=%s xuid=%s" % (self.real_ip or "?", self.xuid or "?"),
-                )
-            self.name = info["name"]
-            self.uuid = info["uuid"]
-            self.client_data = info["client_data"] or {}
-            self.skin_bytes = build_skin(self.client_data)
+        self.name = info["name"]
+        self.uuid = info["uuid"]
+        self.client_data = info["client_data"] or {}
+        self.skin_bytes = build_skin(self.client_data)
+        log(
+            "Login",
+            "Offline login accepted: %s (uuid %s)"
+            % (info["name"], info["uuid"]),
+        )
+        pre = events.call(
+            PlayerPreLoginEvent(self, self.name, uuid=self.uuid, xuid=self.xuid)
+        )
+        if not pre.is_allowed:
             log(
                 "Login",
-                "Offline login accepted: %s (uuid %s)"
-                % (info["name"], info["uuid"]),
+                "PreLogin denied for %s: %s"
+                % (self.name, pre.kick_message or "cancelled"),
             )
-            use_enc = config.ENCRYPTION
-            if config.PROXY_MODE and config.PROXY_ENCRYPTION is not None:
-                use_enc = config.PROXY_ENCRYPTION
-            if use_enc:
-                self.state = "ENCRYPTION_HANDSHAKE"
-                client_pub = spki_to_pub(
-                    base64.b64decode(info["client_key"] or info["identity_key"])
-                )
-                d, pub = self.srv.key
-                salt = secrets.token_bytes(16)
-                spki = base64.b64encode(pub_to_spki(pub)).decode()
-                jwt = jwt_make_es384(
-                    d,
-                    {"alg": "ES384", "x5u": spki},
-                    {"salt": base64.b64encode(salt).decode()},
-                )
-                self.send_packet(
-                    PID_S2C_HANDSHAKE, ByteWriter().write_string(jwt).get()
-                )
-                self.cipher = BedrockCipher(
-                    salt, ecdh(d, client_pub)
-                )  # applies from the next outgoing packet
-            else:
-                self.play_status(PLAY_LOGIN_SUCCESS)
-                self.stage1_done()
-        elif pid == PID_C2S_HANDSHAKE:
-            log("Handshake", "Encryption handshake complete")
+            self.disconnect(pre.kick_message or "disconnected")
+            return
+        use_enc = config.ENCRYPTION
+        if config.PROXY_MODE and config.PROXY_ENCRYPTION is not None:
+            use_enc = config.PROXY_ENCRYPTION
+        if use_enc:
+            self.state = "ENCRYPTION_HANDSHAKE"
+            client_pub = spki_to_pub(
+                base64.b64decode(info["client_key"] or info["identity_key"])
+            )
+            d, pub = self.srv.key
+            salt = secrets.token_bytes(16)
+            spki = base64.b64encode(pub_to_spki(pub)).decode()
+            jwt = jwt_make_es384(
+                d,
+                {"alg": "ES384", "x5u": spki},
+                {"salt": base64.b64encode(salt).decode()},
+            )
+            self.send_packet(
+                PID_S2C_HANDSHAKE, ByteWriter().write_string(jwt).get()
+            )
+            self.cipher = BedrockCipher(
+                salt, ecdh(d, client_pub)
+            )  # applies from the next outgoing packet
+        else:
             self.play_status(PLAY_LOGIN_SUCCESS)
             self.stage1_done()
-        elif pid == PID_CACHE_STATUS:
-            log("Bedrock", "ClientCacheStatus: enabled=%s" % bool(body[:1] and body[0]))
-        elif pid == PID_PACK_RESPONSE:
-            r = ByteReader(body)
-            status = r.read_u8()
-            n = r.read_u16_le()
-            log("Bedrock", "ResourcePackClientResponse status=%d (%d packs)" % (status, n))
-            if status == 3:  # HAVE_ALL_PACKS -> send stack
-                w = ByteWriter()
-                w.write_bool(False)  # mustAccept
-                w.write_varuint32(0).write_varuint32(0)  # behavior packs, resource packs
-                w.write_string(config.GAME_VERSION)  # base game version
-                w.write_u32_le(0)  # experiments
-                w.write_bool(False).write_bool(False)  # previouslyToggled, hasEditorPacks
-                self.send_packet(PID_PACK_STACK, w.get())
-                log("Bedrock", "ResourcePackStack sent (no packs)")
-            elif status == 4:  # COMPLETED
-                self.state = "START_GAME"
-                log("Bedrock", "Resource pack negotiation COMPLETE")
-                # StartGame announces the gamemode now, but the save is only applied at
-                # SetLocalPlayerAsInitialized. Restoring these two fields first keeps
-                # StartGame, UpdateAbilities and AddPlayer in agreement from the first
-                # packet instead of contradicting each other mid-login.
-                self.restore_gamemode(
-                    self.srv.player_storage.get(self.uuid)
-                    if self.srv.player_storage
-                    else None
-                )
-                sg = build_start_game(self.rid, self.gamemode)
-                dbg("World", "StartGame payload", sg)
-                self.send_packet(PID_START_GAME, sg)
-                log("World", "StartGame sent (%d bytes)" % len(sg))
-                if config.SEND_ACTOR_IDS:
-                    self.send_packet(PID_ACTOR_IDS, EMPTY_NBT)
-                if config.SEND_BIOME_DEFS:
-                    self.send_packet(PID_BIOME_DEFS, EMPTY_NBT)
-                if config.SEND_CREATIVE:
-                    self.send_packet(PID_CREATIVE, b"\x00")
-                self.send_packet(PID_CRAFTING_DATA, b"\x00\x00\x00\x00\x01")  # empty CraftingData
-                self.send_packet(PID_SET_TIME, ByteWriter().write_varint32(6000).get())
-                self.state = "WORLD_LOADING"
-                log("World", "Waiting for RequestChunkRadius")
-            elif status == 1:
-                log("Bedrock", "client REFUSED resource packs")
-        elif pid == PID_MOB_EQUIPMENT:
-            if self.spawned:
-                try:
-                    r = ByteReader(body)
-                    actor = r.read_varuint64()
-                    item = read_item_stack_wrapper(r)
-                    inv_slot = r.read_u8()
-                    hotbar = r.read_u8()
-                    window = r.read_u8()
-                    if window == 0 and 0 <= hotbar < 9:
-                        if actor == self.rid:
-                            self.client_selected_slot = hotbar  # record first, so the echo is not suppressed
-                            if hotbar != self.selected_slot:
-                                self.selected_slot = hotbar
-                                self.sync_selected_hotbar()
-                except Exception as e:
-                    dbg("Inventory", "bad MobEquipment: %r" % e)
-        elif pid == PID_ITEM_STACK_REQUEST:
-            if self.spawned:
-                try:
-                    self._apply_stack_requests(body)
-                except Exception as e:
-                    dbg("Inventory", "invalid ItemStackRequest: %r" % e)
-        elif pid == PID_INVENTORY_TRANSACTION:
-            if self.spawned:
-                try:
-                    for tx_type, tx in parse_inventory_transaction(body):
-                        if tx is None:
-                            continue
-                        if tx_type == TX_USE_ITEM:
-                            self.handle_item_use(tx, "transaction")
-                        elif tx_type == TX_USE_ITEM_ON_ENTITY and tx["action"] == ACTION_ATTACK:
-                            self.srv.handle_entity_attack(
-                                self,
-                                tx["target_rid"],
-                                tx["player_pos"],
-                                tx["click_pos"],
-                            )
-                        elif tx_type == TX_RELEASE_ITEM:
-                            self.handle_release_item(tx)
-                except Exception as e:
-                    dbg("Inventory", "bad InventoryTransaction: %r" % e)
-        elif pid == PID_REQ_RADIUS:
-            r = ByteReader(body)
-            want = r.read_varint32()
-            rad = max(1, min(want, config.MAX_RADIUS))
-            log("World", "RequestChunkRadius %d -> using %d" % (want, rad))
-            self.send_packet(PID_RADIUS_UPDATED, ByteWriter().write_varint32(rad).get())
-            self.radius = rad
-            self.center = (SPAWN[0] >> 4, SPAWN[2] >> 4)
-            self.send_publisher(SPAWN)
-            self.queue_chunks()
-            self.stream_chunks()
-            self.play_status(3)
-            log("Player", "PlayStatus(PLAYER_SPAWN) sent, waiting for SetLocalPlayerAsInitialized")
-        elif pid == PID_INITIALIZED:
-            self.state = "SPAWNED"
-            log("Player", "Client entered world (SetLocalPlayerAsInitialized)")
-            self.spawned = True
-            self.force_move_sync = False
-            self.last_input_pos = None
-            saved = self.srv.player_storage.get(self.uuid) if self.srv.player_storage else None
-            if saved and self.apply_dict(saved):
-                log(
-                    "Player",
-                    "%s restored from save (pos %s, %d items)"
-                    % (
-                        self.name,
-                        tuple(round(v, 1) for v in self.feet()),
-                        sum(1 for i in self.inventory if i[1] > 0),
-                    ),
-                )
-            self.on_ground = is_solid(
-                math.floor(self.pos[0]),
-                math.floor(self.pos[1] - EYE_HEIGHT) - 1,
-                math.floor(self.pos[2]),
+
+    def _handle_handshake(self, body):
+        log("Handshake", "Encryption handshake complete")
+        self.play_status(PLAY_LOGIN_SUCCESS)
+        self.stage1_done()
+
+    def _handle_cache_status(self, body):
+        log("Bedrock", "ClientCacheStatus: enabled=%s" % bool(body[:1] and body[0]))
+
+    def _handle_pack_response(self, body):
+        r = ByteReader(body)
+        status = r.read_u8()
+        n = r.read_u16_le()
+        log("Bedrock", "ResourcePackClientResponse status=%d (%d packs)" % (status, n))
+        if status == 3:  # HAVE_ALL_PACKS -> send stack
+            w = ByteWriter()
+            w.write_bool(False)  # mustAccept
+            w.write_varuint32(0)  # behavior packs
+            # PocketMine always activates the client-installed chemistry pack. The client
+            # builds its chemistry block/item registry from this active pack; without it,
+            # ids referenced by the item table / creative data are unregistered and the
+            # Gameface menu throws std::out_of_range.
+            w.write_varuint32(1)  # resource packs
+            w.write_string("0fba4063-dba1-4281-9b89-ff9390653530")  # chemistry pack
+            w.write_string("1.0.0")
+            w.write_string("")  # sub pack name
+            w.write_string(config.GAME_VERSION)  # base game version
+            w.write_u32_le(0)  # experiments
+            w.write_bool(False).write_bool(False)  # previouslyToggled, hasEditorPacks
+            self.send_packet(PID_PACK_STACK, w.get())
+            log("Bedrock", "ResourcePackStack sent (chemistry pack)")
+        elif status == 4:  # COMPLETED
+            self.state = "START_GAME"
+            log("Bedrock", "Resource pack negotiation COMPLETE")
+            # Restore the whole save (gamemode, position, inventory, health) now, before the
+            # PreSpawn sync, so everything we advertise below is already restored.
+            saved = (
+                self.srv.player_storage.get(self.uuid)
+                if self.srv.player_storage
+                else None
             )
-            self.srv.on_join(self)
-            self.sync_inventory()
+            if not (saved and self.apply_dict(saved)):
+                self.restore_gamemode(saved)
+            sg = build_start_game(self.rid, self.gamemode, player_feet=self.feet())
+            self.send_packet(PID_START_GAME, sg)
+            log("World", "StartGame sent (%d bytes)" % len(sg))
+            # PocketMine's PreSpawnPacketHandler sends ALL of this before the client is
+            # initialised (right after StartGame, before RequestChunkRadius). Sending it
+            # late left the pause menu's bindings (players list, permissions, inventory,
+            # metadata) unpopulated at the moment the client reads them, which crashes the
+            # OreUI (std::out_of_range). Order mirrors PocketMine:
+            #   registries, attributes, commands, abilities, adventure settings, metadata,
+            #   inventory, hotbar, creative, crafting data, player list, attributes again.
+            from ..data.registries import (
+                AVAILABLE_COMMANDS,
+                BIOME_DEFINITIONS,
+                CRAFTING_DATA,
+                CREATIVE_CONTENT,
+                ENTITY_IDENTIFIERS,
+            )
+
+            if ENTITY_IDENTIFIERS:
+                self.send_packet(PID_ACTOR_IDS, ENTITY_IDENTIFIERS)
+            if BIOME_DEFINITIONS:
+                self.send_packet(PID_BIOME_DEFS, BIOME_DEFINITIONS)
             self.send_packet(PID_UPDATE_ATTRIBUTES, build_update_attributes(self))
-            # AddPlayer carries abilities too, but it only goes to *other* players, so the
-            # joining player needs these explicitly - same as PocketMine's syncAbilities().
+            self.send_packet(
+                PID_AVAILABLE_COMMANDS, AVAILABLE_COMMANDS or b"\x00" * 8
+            )
             self.sync_abilities()
             self.send_packet(PID_UPDATE_ADVENTURE_SETTINGS, build_update_adventure_settings())
-            self.send_packet(PID_PLAYER_HOTBAR, build_player_hotbar(self.selected_slot))
             self.send_data()
-            log(
-                "World",
-                "%s spawn pose: flags=%s bbox=%.2fx%.2f on_ground=%s feet=%s"
-                % (
-                    self.name,
-                    entity_flags(self),
-                    player_size(self)[0],
-                    player_size(self)[1],
-                    self.on_ground,
-                    tuple(round(v, 2) for v in self.feet()),
-                ),
+            self.sync_inventory()
+            self.sync_selected_hotbar()
+            if config.SEND_CREATIVE:
+                self.send_packet(PID_CREATIVE, CREATIVE_CONTENT or b"\x00")
+            self.send_packet(
+                PID_CRAFTING_DATA, CRAFTING_DATA or b"\x00\x00\x00\x00\x01"
             )
-        elif pid == PID_CONTAINER_CLOSE:
-            if self.spawned:
-                self.on_client_close_window(body[0] if body else 0)
-        elif pid == PID_INTERACT:
-            if self.spawned:
-                self.handle_interact(body)
-        elif pid == PID_PLAYER_ACTION:
-            if self.spawned:
-                self.handle_player_action(body)
-        elif pid == PID_AUTH_INPUT:
-            # Receiving the packet at all proves the client is alive, even if the body is
-            # malformed: the break watchdog uses this and must not fire on a parse error.
-            self.last_input_at = time.time()
-            if self.spawned:
-                self.handle_auth_input(body)
-        elif pid == PID_TEXT:
+            self.send_packet(PID_PLAYER_LIST, build_player_list_add([self]))
+            self.state = "WORLD_LOADING"
+            log("World", "Waiting for RequestChunkRadius")
+        elif status == 1:
+            log("Bedrock", "client REFUSED resource packs")
+
+    def _handle_mob_equipment(self, body):
+        if not self.spawned:
+            return
+        try:
             r = ByteReader(body)
-            ttype = r.read_u8()
-            r.read_bool()
-            if ttype == 1:
-                r.read_string()
-                msg = sanitize_chat(r.read_string())
-                if (msg.startswith("!") or msg.startswith("/")) and self.spawned:
-                    ev_cmd = events.call(PlayerCommandPreprocessEvent(self, msg))
-                    if ev_cmd.is_cancelled:
-                        return
-                    self.srv.command(self, ev_cmd.command)
-                    return
-                if msg and self.spawned:
-                    ev = events.call(PlayerChatEvent(self, msg))
-                    if ev.is_cancelled or not ev.message:
-                        return
-                    log("Chat", "<%s> %s" % (self.name, ev.message))
-                    self.srv.broadcast(
-                        [self._pk(PID_TEXT, build_text(1, self.name, ev.format % (self.name, ev.message)))]
+            actor = r.read_varuint64()
+            item = read_item_stack_wrapper(r)
+            inv_slot = r.read_u8()
+            hotbar = r.read_u8()
+            window = r.read_u8()
+            if window == 0 and 0 <= hotbar < 9:
+                if actor == self.rid:
+                    self.client_selected_slot = hotbar  # record first, so the echo is not suppressed
+                    self.select_hotbar_slot(hotbar)
+        except Exception as e:
+            dbg("Inventory", "bad MobEquipment: %r" % e)
+
+    def _handle_item_stack_request(self, body):
+        if not self.spawned:
+            return
+        try:
+            self._apply_stack_requests(body)
+        except Exception as e:
+            dbg("Inventory", "invalid ItemStackRequest: %r" % e)
+
+    def _handle_normal_transaction(self, tx):
+        """Legacy NormalTransactionData: Pywer only acts on the held-item drop (Q)."""
+        changed = False
+        for act in (tx.get("actions") or []):
+            old = act.get("old") or {}
+            new = act.get("new") or {}
+            if not old.get("id") or new.get("id"):
+                continue
+            window = act.get("window", 0)
+            slot = act.get("slot", 0)
+            if window == 0 and 0 <= slot < len(self.inventory):
+                self.inventory[slot] = ITEM_AIR
+                changed = True
+            key = item_key_for_id(old.get("id") or 0)
+            if key:
+                yaw = math.radians(self.yaw)
+                fx, fy, fz = self.feet()
+                self.srv.drop_item(
+                    (fx - math.sin(yaw) * 0.4, fy + 1.2, fz + math.cos(yaw) * 0.4),
+                    key,
+                    int(old.get("count") or 1),
+                    motion=(0.0, 0.2, 0.0),
+                )
+        if changed:
+            self.sync_inventory()
+
+    def _handle_inventory_transaction(self, body):
+        if not self.spawned:
+            return
+        try:
+            for tx_type, tx in parse_inventory_transaction(body):
+                if tx is None:
+                    continue
+                if tx_type == TX_USE_ITEM:
+                    self.handle_item_use(tx, "transaction")
+                elif tx_type == TX_USE_ITEM_ON_ENTITY and tx["action"] == ACTION_ATTACK:
+                    self.srv.handle_entity_attack(
+                        self,
+                        tx["target_rid"],
+                        tx["player_pos"],
+                        tx["click_pos"],
                     )
-        else:
-            if pid not in self.seen_unknown:
-                self.seen_unknown.add(pid)
-                log("Bedrock", "ignored %s (id %d)" % (packet_name(pid), pid))
+                elif tx_type == TX_RELEASE_ITEM:
+                    self.handle_release_item(tx)
+                elif tx_type == TX_NORMAL:
+                    self._handle_normal_transaction(tx)
+        except Exception as e:
+            dbg("Inventory", "bad InventoryTransaction: %r" % e)
+
+    def _handle_req_radius(self, body):
+        r = ByteReader(body)
+        want = r.read_varint32()
+        rad = max(1, min(want, config.MAX_RADIUS))
+        log("World", "RequestChunkRadius %d -> using %d" % (want, rad))
+        self.send_packet(PID_RADIUS_UPDATED, ByteWriter().write_varint32(rad).get())
+        self.radius = rad
+        self.center = (SPAWN[0] >> 4, SPAWN[2] >> 4)
+        self.send_publisher(SPAWN)
+        self.queue_chunks()
+        self.stream_chunks()
+        self.play_status(3)
+        log("Player", "PlayStatus(PLAYER_SPAWN) sent, waiting for SetLocalPlayerAsInitialized")
+
+    def _handle_initialized(self, body):
+        self.state = "SPAWNED"
+        log("Player", "Client entered world (SetLocalPlayerAsInitialized)")
+        self.spawned = True
+        self.force_move_sync = False
+        self.last_input_pos = None
+        # PocketMine syncs the world time, difficulty, and spawn point when the
+        # player enters the world. In particular, the client pause menu reads the
+        # spawn point even though StartGame already carried a spawn block position.
+        # PocketMine sends no separate SetDifficulty / SetSpawnPosition at spawn; the world
+        # difficulty and spawn block position already travel in StartGame's LevelSettings.
+        # Sending an extra SetSpawnPosition here (with its empty causingBlockPosition) is
+        # redundant and gives the pause menu a second, unsigned spawn to read.
+        self.send_packet(PID_SET_TIME, ByteWriter().write_varint32(6000).get())
+        # The save was applied at StartGame, and the inventory / abilities / metadata /
+        # player list already went out in the PreSpawn phase (status==4), matching
+        # PocketMine. Here we only finish the spawn: ground state, the join broadcast,
+        # and the join chat message.
+        self.on_ground = is_solid(
+            math.floor(self.pos[0]),
+            math.floor(self.pos[1] - EYE_HEIGHT) - 1,
+            math.floor(self.pos[2]),
+        )
+        self.srv.on_join(self)
+        log(
+            "World",
+            "%s spawn pose: flags=%s bbox=%.2fx%.2f on_ground=%s feet=%s"
+            % (
+                self.name,
+                entity_flags(self),
+                player_size(self)[0],
+                player_size(self)[1],
+                self.on_ground,
+                tuple(round(v, 2) for v in self.feet()),
+            ),
+        )
+
+    def _handle_container_close(self, body):
+        if self.spawned:
+            self.on_client_close_window(body[0] if body else 0)
+
+    def _handle_interact(self, body):
+        if self.spawned:
+            self.handle_interact(body)
+
+    def _handle_player_action(self, body):
+        if self.spawned:
+            self.handle_player_action(body)
+
+    def _handle_auth_input(self, body):
+        # Receiving the packet at all proves the client is alive, even if the body is
+        # malformed: the break watchdog uses this and must not fire on a parse error.
+        self.last_input_at = time.time()
+        if self.spawned:
+            self.handle_auth_input(body)
+
+    def _handle_text(self, body):
+        r = ByteReader(body)
+        ttype = r.read_u8()
+        r.read_bool()
+        if ttype != 1:
+            return
+        r.read_string()
+        msg = sanitize_chat(r.read_string())
+        if (msg.startswith("!") or msg.startswith("/")) and self.spawned:
+            ev_cmd = events.call(PlayerCommandPreprocessEvent(self, msg))
+            if ev_cmd.is_cancelled:
+                return
+            self.srv.command(self, ev_cmd.command)
+            return
+        if msg and self.spawned:
+            ev = events.call(PlayerChatEvent(self, msg))
+            if ev.is_cancelled or not ev.message:
+                return
+            log("Chat", "<%s> %s" % (self.name, ev.message))
+            self.srv.broadcast(
+                [self._pk(PID_TEXT, build_text(1, self.name, ev.format % (self.name, ev.message)))]
+            )
+
+    def _handle_command_request(self, body):
+        """CommandRequestPacket - how a modern client sends /commands (not TextPacket).
+
+        The packet is ``command`` (string), a CommandOriginData blob, an ``isInternal``
+        bool and a version. Only the command string is needed to dispatch it, so the
+        rest is left unread. Mirrors InGamePacketHandler::handleCommandRequest.
+        """
+        if not self.spawned:
+            return
+        try:
+            command = ByteReader(body).read_string()
+        except Exception as e:
+            dbg("Commands", "bad CommandRequest: %r" % e)
+            return
+        command = command.lstrip("/")
+        if not command:
+            return
+        ev = events.call(PlayerCommandPreprocessEvent(self, "/" + command))
+        if ev.is_cancelled:
+            return
+        self.srv.command(self, ev.command.lstrip("/!"))
+        log("Commands", "%s ran /%s" % (self.name, command))
+
+    def _handle_animate(self, body):
+        """AnimatePacket is spam on left-click and pywer does not use it (PM drops it)."""
+        return
+
+    def _handle_block_pick_request(self, body):
+        """BlockPickRequestPacket - creative "pick block". Not implemented; ignored safely."""
+        return
+
+    def _handle_set_player_game_type(self, body):
+        """SetPlayerGameTypePacket - a client asking to change its own gamemode (op only).
+
+        pywer does not implement permissions, so a request here is ignored rather than
+        trusted; the client is resynced with its real gamemode.
+        """
+        if not self.spawned:
+            return
+        try:
+            gamemode = ByteReader(body).read_varint32()
+        except Exception:
+            return
+        if gamemode != self.gamemode:
+            dbg("Player", "%s requested gamemode %d (ignored)" % (self.name, gamemode))
 
     # ---- movement (see player/movement.py for the PocketMine sources this is ported from)
     def feet(self):
@@ -1417,6 +1874,70 @@ class Session:
             return False
         setattr(self, attr, value)
         self.meta_dirty = True
+        return True
+
+    # ---- Player::toggle* - each fires its PocketMine event and honours cancellation
+    def toggle_sneak(self, sneak, sneak_pressed=True):
+        if sneak == self.sneaking and sneak_pressed == self.sneak_pressed:
+            return True
+        self.sneak_pressed = sneak_pressed
+        if events.call(PlayerToggleSneakEvent(self, sneak, sneak_pressed)).is_cancelled:
+            return False
+        return self._toggle("sneaking", sneak)
+
+    def toggle_sprint(self, sprint):
+        if sprint == self.sprinting:
+            return True
+        if events.call(PlayerToggleSprintEvent(self, sprint)).is_cancelled:
+            return False
+        return self._toggle("sprinting", sprint)
+
+    def toggle_swim(self, swim):
+        if swim == self.swimming:
+            return True
+        if events.call(PlayerToggleSwimEvent(self, swim)).is_cancelled:
+            return False
+        return self._toggle("swimming", swim)
+
+    def toggle_glide(self, glide):
+        if glide == self.gliding:
+            return True
+        if events.call(PlayerToggleGlideEvent(self, glide)).is_cancelled:
+            return False
+        return self._toggle("gliding", glide)
+
+    def toggle_flight(self, fly):
+        if fly == self.flying:
+            return True
+        ev = PlayerToggleFlightEvent(self, fly)
+        if not self.allow_flight:
+            # PocketMine pre-cancels a flight toggle the player is not permitted to make.
+            ev.cancel()
+        if events.call(ev).is_cancelled:
+            return False
+        return self._toggle("flying", fly)
+
+    def miss_swing(self):
+        """Player::missSwing - play the no-damage swing unless a plugin cancels it."""
+        if not events.call(PlayerMissSwingEvent(self)).is_cancelled:
+            self.broadcast_arm_swing()
+
+    def select_hotbar_slot(self, hotbar_slot):
+        """Player::selectHotbarSlot - fire PlayerItemHeldEvent and apply if allowed.
+
+        PocketMine echoes MobEquipment back to the client *only* when the selection is
+        refused (InventoryManager::syncSelectedHotbarSlot). On success the client already
+        switched, so sending an unsolicited self-equipment packet made the client crash.
+        """
+        if not 0 <= hotbar_slot < len(self.inventory):
+            return False
+        if hotbar_slot == self.selected_slot:
+            return True
+        ev = events.call(PlayerItemHeldEvent(self, self.inventory[hotbar_slot], hotbar_slot))
+        if ev.is_cancelled:
+            self.sync_selected_hotbar()  # tell the client the real slot
+            return False
+        self.selected_slot = hotbar_slot
         return True
 
     def _tick_entity_motion(self):
@@ -1468,6 +1989,214 @@ class Session:
         """
         self.send_packet(PID_UPDATE_ATTRIBUTES, build_update_attributes(self))
 
+    def heal(self, amount):
+        """Entity::heal - raise health up to the max and refresh the bars."""
+        amount = float(amount)
+        if amount <= 0 or self.dead:
+            return
+        ev = events.call(EntityRegainHealthEvent(self, amount, "generic"))
+        if ev.is_cancelled:
+            return
+        amount = float(ev.amount)
+        if amount <= 0:
+            return
+        self.health = min(self.max_health, self.health + amount)
+        self.sync_attributes()
+
+    def set_max_health(self, value):
+        """Change max health (Health Boost effect); clamp current health down if needed."""
+        self.max_health = max(1.0, float(value))
+        if self.health > self.max_health:
+            self.health = self.max_health
+        self.sync_attributes()
+
+    def add_exhaustion(self, amount):
+        """HungerManager::exhaust - drain saturation first, then hunger, in chunks of 4."""
+        if self.gamemode not in (0, 2):  # survival / adventure only
+            return
+        self.exhaustion += float(amount)
+        while self.exhaustion >= 4.0:
+            self.exhaustion -= 4.0
+            if self.saturation > 0:
+                self.saturation = max(0.0, self.saturation - 1.0)
+            else:
+                self.hunger = max(0.0, self.hunger - 1.0)
+
+    def add_food(self, amount):
+        self.hunger = max(0.0, min(20.0, self.hunger + float(amount)))
+
+    def add_saturation(self, amount):
+        self.saturation = max(0.0, min(20.0, self.saturation + float(amount)))
+
+    def tick_hunger(self):
+        """HungerManager::tick - natural regeneration and starvation every 80 ticks."""
+        if self.dead or self.gamemode not in (0, 2):
+            return
+        self.food_tick_timer += 1
+        if self.food_tick_timer >= 80:
+            self.food_tick_timer = 0
+        if self.food_tick_timer == 0:
+            if self.hunger >= 18.0:
+                if self.health < self.max_health:
+                    self.heal(1.0)
+                    self.add_exhaustion(6.0)
+            elif self.hunger <= 0.0:
+                if self.health > 1.0:
+                    self.damage(1.0, cause="starvation")
+        if self.hunger <= 6.0:
+            self.sprinting = False
+
+    def add_xp(self, amount):
+        """Player::addXp - add experience points, rolling over into levels."""
+        amount = int(amount)
+        if amount <= 0:
+            return
+        self.experience += amount
+        while (
+            self.experience_level < 24791
+            and self.experience >= xp_to_next(self.experience_level)
+        ):
+            self.experience -= xp_to_next(self.experience_level)
+            self.experience_level += 1
+        self.sync_attributes()
+
+    def get_effect(self, effect_id):
+        return self.effects.get(effect_id)
+
+    def add_effect(self, effect_id, duration_ticks, amplifier=0, particles=True, ambient=False):
+        """Player::addEffect - grant a status effect and tell the client."""
+        effect_id = int(effect_id)
+        amplifier = int(amplifier)
+        if effect_id in effect_types.INSTANT:
+            effect_types.on_add(self, effect_id, amplifier)
+            return
+        duration_ticks = max(1, int(duration_ticks or 1))
+        existing = self.effects.get(effect_id)
+        if existing is not None and existing["amp"] > amplifier:
+            amplifier = existing["amp"]
+        self.effects[effect_id] = {
+            "amp": amplifier,
+            "ticks": duration_ticks,
+            "particles": bool(particles),
+            "ambient": bool(ambient),
+        }
+        effect_types.on_add(self, effect_id, amplifier)
+        self.send_packet(
+            PID_MOB_EFFECT,
+            build_mob_effect(
+                self.rid, EFFECT_ADD, effect_id, amplifier, particles, duration_ticks, self.env_tick
+            ),
+        )
+
+    def remove_effect(self, effect_id):
+        if self.effects.pop(effect_id, None) is None:
+            return
+        effect_types.on_remove(self, effect_id)
+        self.send_packet(
+            PID_MOB_EFFECT,
+            build_mob_effect(self.rid, EFFECT_REMOVE, effect_id, 0, False, 0, self.env_tick),
+        )
+
+    def clear_effects(self):
+        for effect_id in list(self.effects):
+            self.remove_effect(effect_id)
+
+    def tick_effects(self):
+        if not self.effects:
+            return
+        for effect_id in list(self.effects):
+            st = self.effects.get(effect_id)
+            if st is None:
+                continue
+            st["ticks"] -= 1
+            if st["ticks"] % 20 == 0:
+                effect_types.tick(self, effect_id, st["amp"])
+            if st["ticks"] <= 0:
+                self.remove_effect(effect_id)
+
+    def armor_points(self):
+        total = 0
+        for item in self.containers.armor:
+            if item and item[0]:
+                total += ARMOR_POINTS.get(item[0], 0)
+        return total
+
+    def _drop_xp(self, amount, pos):
+        """Spawn experience orbs for a reward (PM drops orbs); fall back to direct XP."""
+        amount = int(amount)
+        if amount <= 0:
+            return
+        mgr = getattr(self.srv, "entity_mgr", None)
+        if mgr is not None:
+            from ..entity.item import ExperienceOrb
+
+            spawned = mgr.spawn(
+                ExperienceOrb,
+                xp=amount,
+                pos=pos,
+                motion=(0.0, 0.15, 0.0),
+                spawned_at=time.time(),
+            )
+            if spawned is not None:
+                return
+        self.add_xp(amount)
+
+    def tick_environment(self):
+        """Environmental damage: void, lava, fire, drowning, cactus contact, suffocation."""
+        if self.dead or self.gamemode not in (0, 2):
+            return
+        self.env_tick += 1
+        fx = math.floor(self.feet()[0])
+        fy = math.floor(self.feet()[1])
+        fz = math.floor(self.feet()[2])
+        eye_y = math.floor(self.feet()[1] + 1.62)
+        if self.feet()[1] < config.MIN_Y - 64:
+            if self.env_tick % 10 == 0:
+                self.damage(4.0, cause="void")
+            return
+        try:
+            feet_key = get_block(fx, fy, fz)
+            eye_key = get_block(fx, eye_y, fz)
+        except Exception:
+            return
+        if effect_types.prevents_fire(self):
+            self.fire_ticks = 0
+        elif feet_key in ("lava", "flowing_lava") or eye_key in ("lava", "flowing_lava"):
+            if self.env_tick % 10 == 0:
+                self.damage(4.0, cause="lava")
+            self.fire_ticks = 300
+        elif feet_key == "fire":
+            if self.env_tick % 20 == 0:
+                self.damage(1.0, cause="fire")
+        elif self.fire_ticks > 0:
+            self.fire_ticks -= 1
+            if self.env_tick % 20 == 0:
+                self.damage(1.0, cause="fire_tick")
+        if eye_key == "water" and not effect_types.prevents_drowning(self):
+            self.air -= 1
+            if self.air < 0 and self.env_tick % 20 == 0:
+                self.damage(1.0, cause="drowning")
+        else:
+            self.air = 300
+        if self.env_tick % 10 == 0:
+            try:
+                self.send_data()
+            except Exception:
+                pass
+        if self.env_tick % 10 == 0:
+            for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                try:
+                    if get_block(fx + dx, fy, fz + dz) == "cactus":
+                        self.damage(1.0, cause="contact")
+                        return
+                except Exception:
+                    pass
+            try:
+                if is_solid(fx, eye_y, fz):
+                    self.damage(1.0, cause="suffocation")
+            except Exception:
+                pass
+
     def damage(self, amount, attacker=None, source_rid=None, cause=None):
         """Entity::attack / EntityDamageEvent pipeline for players.
 
@@ -1507,8 +2236,19 @@ class Session:
         amount = float(ev.amount)
         if amount < 0.0:
             return False
+        # Armor reduces most damage; void/starvation/magic bypass it.
+        if amount > 0.0 and self.gamemode in (0, 2) and cause not in ("void", "starvation", "magic"):
+            points = self.armor_points()
+            if points:
+                amount *= max(0.0, 1.0 - min(20, points) * 0.04)
+        # Absorption hearts soak damage first.
+        if amount > 0.0 and self.absorption > 0:
+            absorbed = min(self.absorption, amount)
+            self.absorption -= absorbed
+            amount -= absorbed
         self.health = max(0.0, self.health - amount)
         self.hurt_time = 10
+        self.add_exhaustion(0.1)  # PlayerExhaustEvent::CAUSE_DAMAGE
         if attacker is not None:
             dx = self.feet()[0] - attacker.feet()[0]
             dz = self.feet()[2] - attacker.feet()[2]
@@ -1539,12 +2279,37 @@ class Session:
         ev = events.call(PlayerDeathEvent(self, death_message=message))
         if ev.death_message:
             self.srv.broadcast([self._pk(PID_TEXT, build_text(0, "", ev.death_message))])
+        from ..packets.respawn import (
+            RESPAWN_SEARCHING_FOR_SPAWN,
+            build_death_info,
+            build_respawn,
+        )
+        from ..protocol.packet_ids import PID_DEATH_INFO, PID_RESPAWN
+
+        spawn = (SPAWN[0] + 0.5, SPAWN[1] + 1.0, SPAWN[2] + 0.5)
+        self.send_packet(
+            PID_RESPAWN,
+            build_respawn(
+                RESPAWN_SEARCHING_FOR_SPAWN,
+                (spawn[0], spawn[1] + 0.62, spawn[2]),
+                self.rid,
+            ),
+        )
+        self.send_packet(
+            PID_DEATH_INFO,
+            build_death_info(
+                "death.attack.generic",
+                [killer_name if killer is not None else self.name],
+            ),
+        )
+        self.sync_attributes()
+        log("Player", "%s died (by %s); awaiting respawn" % (self.name, killer_name))
+
+    def respawn(self):
+        """Player::respawn - the client pressed Respawn on the death screen."""
+        if not self.dead:
+            return
         respawn_pos = (SPAWN[0] + 0.5, SPAWN[1] + 1.0, SPAWN[2] + 0.5)
-        # Dispatched before the teleport, not after it: the whole point of this event is
-        # to let a plugin redirect the respawn (bed, lobby, arena), and firing it once
-        # the player was already moved - with the return value thrown away - meant the
-        # only spawn-point hook could never choose anything. A malformed rewrite falls
-        # back to the world spawn instead of teleporting the player into garbage.
         ev = events.call(PlayerRespawnEvent(self, respawn_pos))
         pos = getattr(ev, "respawn_pos", None)
         if not (
@@ -1557,16 +2322,29 @@ class Session:
             pos = (float(pos[0]), float(pos[1]), float(pos[2]))
         self.teleport(*pos)
         self.health = self.max_health
+        self.hunger = 20.0
+        self.saturation = 5.0
+        self.exhaustion = 0.0
+        self.fire_ticks = 0
+        self.air = 300
         self.hurt_time = 0
         self.fall_distance = 0.0
         self.last_fall = 0.0
         self.dead = False
+        from ..packets.respawn import RESPAWN_READY_TO_SPAWN, build_respawn
+        from ..protocol.packet_ids import PID_RESPAWN
+
+        self.send_packet(
+            PID_RESPAWN,
+            build_respawn(
+                RESPAWN_READY_TO_SPAWN,
+                (pos[0], pos[1] + 0.62, pos[2]),
+                self.rid,
+            ),
+        )
         self.sync_attributes()
         self.send_data()
-        log(
-            "Player",
-            "%s died (killed by %s), respawned at %s" % (self.name, killer_name, pos),
-        )
+        log("Player", "%s respawned at %s" % (self.name, pos))
 
     def send_data(self, to_all=False):
         """Entity::sendData: SetActorData with flags + bounding box (to everybody, or only to this player)."""
@@ -1597,12 +2375,12 @@ class Session:
         else:
             self.fall_distance = 0.0
         if on_ground and self.fall_distance > 0:
-            if self.fall_distance >= 3:
-                dbg(
-                    "Move",
-                    "%s landed after falling %.1f blocks"
-                    % (self.name, self.fall_distance),
-                )
+            # Living::calculateFallDamage: ceil(distance - 3 - jump_boost_level)
+            jump = self.get_effect(effect_types.JUMP_BOOST)
+            jump_level = (jump["amp"] + 1) if jump is not None else 0
+            damage = math.ceil(self.fall_distance - 3 - jump_level)
+            if damage > 0 and not self.gamemode_is_creative():
+                self.damage(float(damage), cause="fall")
             self.last_fall = self.fall_distance
             self.fall_distance = 0.0
 
@@ -1653,7 +2431,24 @@ class Session:
         last = self.last_loc
         d = sum((cur[i] - last[i]) ** 2 for i in range(3))
         ang = abs(last[3] - cur[3]) + abs(last[4] - cur[4])
+        if self.sprinting and d > 0.0001:
+            # PlayerExhaustEvent::CAUSE_SPRINTING: 0.01 per block of horizontal distance.
+            self.add_exhaustion(
+                0.01 * math.sqrt((cur[0] - last[0]) ** 2 + (cur[2] - last[2]) ** 2)
+            )
         if d > 0.0001 or ang > 1.0:
+            # Player::processMostRecentMovements fires PlayerMoveEvent here and lets a
+            # listener veto the move or redirect its destination.
+            if events.has_handlers(PlayerMoveEvent):
+                ev = events.call(PlayerMoveEvent(self, last[:3], cur[:3]))
+                if ev.is_cancelled:
+                    self.revert_movement(last[:3])
+                    return
+                to = tuple(getattr(ev, "to_pos", cur[:3]))
+                if to != cur[:3]:
+                    log("Move", "%s move redirected by a plugin to %s" % (self.name, to))
+                    self.teleport(float(to[0]), float(to[1]), float(to[2]))
+                    return
             self.last_loc = cur
             self.srv.broadcast(
                 [self._pk(PID_MOVE_ACTOR_ABSOLUTE, build_move_actor_absolute(self))],
@@ -1759,16 +2554,16 @@ class Session:
             )  # not in PM 5.22, flags exist in the protocol
             mismatch = False
             if sneaking is not None:
-                mismatch |= not self._toggle("sneaking", sneaking)
+                mismatch |= not self.toggle_sneak(sneaking, flag_set(flags, F_SNEAKING))
             if sprinting is not None:
-                mismatch |= not self._toggle("sprinting", sprinting)
+                mismatch |= not self.toggle_sprint(sprinting)
             if swimming is not None:
-                mismatch |= not self._toggle("swimming", swimming)
+                mismatch |= not self.toggle_swim(swimming)
             if gliding is not None:
-                mismatch |= not self._toggle("gliding", gliding)
+                mismatch |= not self.toggle_glide(gliding)
             if flying is not None:
                 was_flying = self.flying
-                mismatch |= not self._toggle("flying", flying, self.allow_flight)
+                mismatch |= not self.toggle_flight(flying)
                 if self.flying != was_flying:
                     # UpdateAbilities is the only packet that carries the FLYING bit, so
                     # without this the client keeps whatever was true when we spawned it.
@@ -1782,16 +2577,31 @@ class Session:
                 self.send_data()  # refused: tell the client the real state
             # InGamePacketHandler only fires jump/missSwing when the flag set changes.
             if flag_set(flags, F_START_JUMPING):
+                events.call(PlayerJumpEvent(self))
                 self.jumps += 1
                 dbg("Move", "%s jumped" % self.name)
             if flag_set(flags, F_MISSED_SWING):
-                self.broadcast_arm_swing()
+                self.miss_swing()
         if not self.force_move_sync and has_moved:
             self.last_input_pos = raw
             self.handle_movement(new_feet)
 
-        # PocketMine processes PlayerBlockActions first, then the item-interaction
-        # transaction, preserving the wire order in PlayerAuthInput::decodePayload.
+        # PocketMine processes the item-interaction transaction first, then the item stack
+        # request, and the block actions last (they may have been predicted by the former).
+        item_use = d.get("item_use")
+        if item_use is not None and "action" in item_use:
+            # The PlayerAuthInput ItemInteractionData carries only inventory actions, not a
+            # block click; the standalone InventoryTransactionPacket is the placement path.
+            self.handle_item_use(item_use, "auth_input")
+        stack_request = d.get("stack_request")
+        if stack_request is not None:
+            # A MINE_BLOCK request accompanies breaking. The drop is spawned as an item
+            # entity, so the inventory itself does not change - but the request must still be
+            # answered or the client times out and drops itself.
+            self._pending_changed_slots.clear()
+            self._handle_stack_requests(
+                [(stack_request[0], [(ACTION_MINE_BLOCK,) + stack_request[1][0][1:]])]
+            )
         actions = d.get("block_actions", [])
         if actions and not self.seen_block_actions:
             self.seen_block_actions = True
@@ -1803,37 +2613,9 @@ class Session:
                 ),
             )
         for action, bpos, face in actions:
-            if action == BA_START_BREAK:
-                if bpos is not None:
-                    self.start_break(bpos, face)
-            elif action in (BA_CONTINUE_DESTROY_BLOCK, BA_CRACK_BREAK):
-                if bpos is not None:
-                    self.continue_break(bpos, face)
-            elif action == BA_PREDICT_DESTROY_BLOCK:
-                # This is only the *client's* guess that the block is gone. With
-                # serverAuthoritativeBlockBreaking the server owns the timing, so acting on
-                # it here would destroy the block long before hardness*5 elapsed (the client
-                # predicts early), which also killed the crack animation.
-                if bpos is not None and self.break_target == tuple(bpos):
-                    dbg(
-                        "World",
-                        "client predicted destroy at %.0f%%, waiting for the server timer"
-                        % (self.break_progress * 100),
-                    )
-            elif action in (BA_ABORT_BREAK, BA_STOP_BREAK):
-                self.stop_break(bpos)
-        item_use = d.get("item_use")
-        if item_use is not None:
-            self.handle_item_use(item_use, "auth_input")
-        stack_request = d.get("stack_request")
-        if stack_request is not None:
-            # A MINE_BLOCK request accompanies breaking. The drop is spawned as an item
-            # entity, so the inventory itself does not change - but the request must still be
-            # answered or the client times out and drops itself.
-            self._pending_changed_slots.clear()
-            self._handle_stack_requests(
-                [(stack_request[0], [(ACTION_MINE_BLOCK,) + stack_request[1][0][1:]])]
-            )
+            if bpos is None:
+                continue
+            self.player_action_from_data(action, bpos, face)
         self.mtick += 1
         self.stream_chunks()
 
@@ -1850,40 +2632,27 @@ class Session:
     def _held_block_key(self, tx):
         """Work out which block is being placed.
 
-        The client's own `blockRuntimeId` wins when it resolves, because that is the id the
-        client actually rendered - PocketMine uses the held item, but pywer hardcodes block
-        state names (pillar_axis, infiniburn_bit, ...) and any wrong guess there makes our
-        hash differ from the client's, which would silently break placement for that block
-        only. The held item is the fallback, and a disagreement between the two is logged.
+        PocketMine places the *held item's* block (``Player::interactBlock`` ->
+        ``Item::place``); the ``blockRuntimeId`` carried by the transaction is the block
+        that was clicked, NOT the block to place. Trusting it used to place the clicked
+        block's type instead (e.g. placing wood on stone put stone).
         """
-        declared = (
-            tx.get("block_runtime_id")
-            or (tx.get("item") or {}).get("block_runtime")
-            or 0
-        )
-        from_runtime = block_key_from_runtime(declared)
         held = self._held_slot_item()
         from_hand = (
             item_key_from_id(held[0])
             if held is not None and held[1] > 0
             else None
         )
-        if from_runtime and from_hand and from_runtime != from_hand:
-            log(
-                "World",
-                "%s: client runtime id %d is %s but the hand holds %s; trusting the client"
-                % (self.name, declared & 0xFFFFFFFF, from_runtime, from_hand),
-            )
-        if from_runtime:
-            return from_runtime, "client"
-        if (
-            from_hand
-            and from_hand in BLOCK_RUNTIME
-            and from_hand not in ("air", "water", "bedrock")
-        ):
+        if from_hand in BLOCK_RUNTIME and from_hand not in ("air", "water", "bedrock"):
             return from_hand, "hand"
-        item_id = (tx.get("item") or {}).get("id") or 0
-        key = item_key_from_id(item_id)
+        # Fall back to the held stack carried by the transaction itself.
+        item = tx.get("item") or {}
+        from_runtime = block_key_from_runtime(
+            item.get("block_runtime") or 0
+        )
+        if from_runtime in BLOCK_RUNTIME and from_runtime not in ("air", "water", "bedrock"):
+            return from_runtime, "item-runtime"
+        key = item_key_from_id(item.get("id") or 0)
         return (key, "item-id") if key and key in BLOCK_RUNTIME else (None, None)
 
     def try_place_block(self, tx):
@@ -1914,6 +2683,10 @@ class Session:
                 return True
             if clicked == "chest":
                 self.open_chest(pos)
+            if clicked in ("furnace", "lit_furnace", "blast_furnace", "smoker"):
+                self.open_furnace(pos)
+            if clicked == "tnt":
+                self.srv.prime_tnt(pos)
                 return True
         key, source = self._held_block_key(tx)
         if key is None:
@@ -1970,7 +2743,7 @@ class Session:
             "%s PLACED %s -> %d,%d,%d (clicked %s face %s)"
             % (self.name, key, nx, ny, nz, clicked, face),
         )
-        self.play_sound_at(nx, ny, nz, block_sound(key, SOUND_PLACE), 0.7)
+        self._play_block_level_sound((nx, ny, nz), key, SOUND_PLACE_EVENT)
         return True
 
     def _trace_item_use(self, tx, source="transaction"):
@@ -2146,6 +2919,10 @@ class Session:
     def handle_use_item(self, tx):
         """Handles UseItemTransactionData for projectiles like snowballs."""
         held_item = self._held_slot_item()
+        if held_item is not None and held_item[0] in POTION_IDS:
+            return self._drink_potion(held_item)
+        if held_item is not None and held_item[0] in FOOD:
+            return self._eat_food(held_item)
         # Same rule as the bow release: the server decides what is being thrown from its
         # own inventory, not from the item id the client put in the transaction.
         if held_item is not None and held_item[0] in SNOWBALL_IDS:
@@ -2196,9 +2973,92 @@ class Session:
         return False
 
 
+    def _eat_food(self, held_item):
+        """Consume one food item: restore hunger + saturation and shrink the stack."""
+        if self.hunger >= 20.0 and held_item[0] not in ALWAYS_EDIBLE:
+            return False
+        hunger, saturation = FOOD[held_item[0]]
+        self.add_food(hunger)
+        self.add_saturation(saturation)
+        if not self.gamemode_is_creative():
+            slot = self.selected_slot
+            if 0 <= slot < len(self.inventory):
+                it = self.inventory[slot]
+                iid, cnt, meta = it[0], it[1], it[2]
+                if iid == held_item[0] and cnt > 0:
+                    nbt = it[3] if len(it) > 3 else b""
+                    self.inventory[slot] = ITEM_AIR if cnt <= 1 else item_tuple(iid, cnt - 1, meta, nbt)
+                    try:
+                        self.sync_inventory_slots([slot])
+                    except Exception:
+                        pass
+        self.sync_attributes()
+        if held_item[0] == _ITEM_ID_BY_NAME.get("minecraft:golden_apple"):
+            self.add_effect(effect_types.REGENERATION, 100, 1)
+            self.add_effect(effect_types.ABSORPTION, 2400, 0)
+        elif held_item[0] == _ITEM_ID_BY_NAME.get("minecraft:enchanted_golden_apple"):
+            self.add_effect(effect_types.REGENERATION, 400, 1)
+            self.add_effect(effect_types.ABSORPTION, 2400, 3)
+            self.add_effect(effect_types.RESISTANCE, 6000, 0)
+            self.add_effect(effect_types.FIRE_RESISTANCE, 6000, 0)
+        return True
+
+    def _drink_potion(self, item):
+        """Drink/splash a potion: apply its effect(s) and consume the item."""
+        nbt = item[3] if len(item) > 3 else b""
+        effect = _potion_effect(nbt) or _LEGACY_POTION_META.get(item[2])
+        if effect is None:
+            return False
+        effect_id, ticks, amp = effect
+        is_splash = item[0] in (
+            _ITEM_ID_BY_NAME.get("minecraft:splash_potion"),
+            _ITEM_ID_BY_NAME.get("minecraft:lingering_potion"),
+        )
+        targets = [self]
+        if is_splash:
+            try:
+                sx, sy, sz = self.feet()
+                for p in self.srv.playing():
+                    if p is self:
+                        continue
+                    fx, fy, fz = p.feet()
+                    if (fx - sx) ** 2 + (fy - sy) ** 2 + (fz - sz) ** 2 <= 16.0:
+                        targets.append(p)
+            except Exception:
+                pass
+        for t in targets:
+            t.add_effect(effect_id, ticks, amp)
+        if not self.gamemode_is_creative():
+            slot = self.selected_slot
+            if 0 <= slot < len(self.inventory):
+                it = self.inventory[slot]
+                self.inventory[slot] = (
+                    ITEM_AIR if it[1] <= 1 else item_tuple(it[0], it[1] - 1, it[2], item_nbt(it))
+                )
+                try:
+                    self.sync_inventory_slots([slot])
+                except Exception:
+                    pass
+        return True
+
     def play_sound_at(self, x, y, z, sound, volume=1.0, pitch=1.0):
         self.srv.broadcast(
             [self._pk(PID_PLAY_SOUND, build_play_sound(sound, (x, y, z), volume, pitch))]
+        )
+
+    def _play_block_level_sound(self, pos, key, sound_id):
+        """PocketMine BlockBreakSound/BlockPlaceSound: LevelSoundEvent with the block's
+        runtime id as extraData. This is what the vanilla client actually plays for
+        breaking/placing - a PlaySoundPacket with a string name does not produce it."""
+        self.srv.broadcast(
+            [
+                self._pk(
+                    PID_LEVEL_SOUND_EVENT,
+                    build_level_sound_event(
+                        sound_id, (pos[0], pos[1], pos[2]), BLOCK_RUNTIME.get(key, 0)
+                    ),
+                )
+            ]
         )
 
     def handle_interact(self, body):
@@ -2236,6 +3096,11 @@ class Session:
             self.pending_open = self.open_main_inventory
             return False
         self.close_main_inventory(notify=False)
+        if events.call(
+            InventoryOpenEvent(self, self.inventory_window_id, WINDOW_INVENTORY)
+        ).is_cancelled:
+            dbg("Inventory", "%s's inventory open was cancelled" % self.name)
+            return False
         self.open_window = True
         self.open_window_id = self.srv.next_window_id()
         self.container_id = self.srv.container_id()
@@ -2243,12 +3108,13 @@ class Session:
             PID_CONTAINER_OPEN,
             build_container_open(self.open_window_id, WINDOW_INVENTORY, self.rid),
         )
-        # PocketMine does associateIdWithInventory($windowId, $player->getInventory()) before
-        # opening: the new window *is* the player inventory. Without serving the contents
-        # under the opened window the client binds its inventory screen to a container it has
-        # never seen and crashes, so the window is registered and filled here.
+        # PocketMine associates the new window with the player inventory and then does *not*
+        # re-sync the contents: the client already has them (and their stack ids) from the
+        # last sync, and re-sending with freshly minted stack ids made every later ItemStack
+        # request fail its stack-id check. Re-serve the contents under the opened window using
+        # the *existing* stack ids so there is no drift.
         self.window_to_container[self.open_window_id] = CONTAINER_INVENTORY
-        self.sync_container(CONTAINER_INVENTORY, window=self.open_window_id)
+        self._resend_inventory_contents(self.open_window_id)
         log(
             "Inventory",
             "%s opened the inventory (window %d, contents window %d, container %d)"
@@ -2272,6 +3138,9 @@ class Session:
         """Open a 3x3 workbench window at pos. Returns False when a plugin cancelled it."""
         if not self._fire_block_interact(pos, "crafting_table"):
             return False
+        if events.call(InventoryOpenEvent(self, None, WINDOW_WORKBENCH)).is_cancelled:
+            dbg("Inventory", "%s's workbench open was cancelled" % self.name)
+            return False
         if self.open_window:
             self.close_main_inventory(notify=False)
         self.open_window = True
@@ -2289,6 +3158,9 @@ class Session:
     def open_chest(self, pos):
         """Open a 27-slot chest container window at pos. Returns False when cancelled."""
         if not self._fire_block_interact(pos, "chest"):
+            return False
+        if events.call(InventoryOpenEvent(self, None, WINDOW_CONTAINER)).is_cancelled:
+            dbg("Inventory", "%s's chest open was cancelled" % self.name)
             return False
         if self.open_window:
             self.close_main_inventory(notify=False)
@@ -2309,11 +3181,43 @@ class Session:
         log("Inventory", "%s opened chest at %s (window %d)" % (self.name, pos, self.open_window_id))
         return True
 
+    def open_furnace(self, pos):
+        """Open a 3-slot furnace (input, fuel, output). Returns False when cancelled."""
+        key = get_block(*pos)
+        if not self._fire_block_interact(pos, key):
+            return False
+        if events.call(InventoryOpenEvent(self, None, WINDOW_FURNACE)).is_cancelled:
+            return False
+        if self.open_window:
+            self.close_main_inventory(notify=False)
+        self.open_window = True
+        self.open_window_id = self.srv.next_window_id()
+        self.open_window_pos = pos
+        self.open_window_type = WINDOW_FURNACE
+        furnace = self.srv.furnaces.setdefault(
+            pos,
+            {"items": [ITEM_AIR, ITEM_AIR, ITEM_AIR], "burn": 0, "max_burn": 0, "cook": 0},
+        )
+        self.send_packet(
+            PID_CONTAINER_OPEN,
+            build_container_open(self.open_window_id, WINDOW_FURNACE, -1, pos),
+        )
+        self.window_to_container[self.open_window_id] = self.open_window_id
+        self.send_packet(
+            PID_INVENTORY_CONTENT,
+            build_inventory_content(
+                self.open_window_id, furnace["items"], container_id=self.open_window_id
+            ),
+        )
+        log("Inventory", "%s opened furnace at %s (window %d)" % (self.name, pos, self.open_window_id))
+        return True
+
     def close_main_inventory(self, notify=True):
         if not self.open_window:
             return
         window = self.open_window_id or self.inventory_window_id
         wtype = self.open_window_type or WINDOW_INVENTORY
+        events.call(InventoryCloseEvent(self, window, wtype))
         if self.open_window_type == WINDOW_WORKBENCH:
             c3 = self.containers.complex.get("crafting3x3")
             if c3:
@@ -2384,14 +3288,13 @@ class Session:
         )
 
     def handle_player_action(self, body):
-        """Legacy PlayerActionPacket break actions.
+        """PlayerActionPacket - the legacy block-action transport.
 
-        Only used as a fallback: some clients send these instead of the PlayerAuthInput
-        block actions, and once a session has shown us PlayerAuthInput actions we ignore
-        them so the same break is never processed twice.
+        PocketMine always processes this packet (via ``handlePlayerActionFromData``);
+        it is not mutually exclusive with the PlayerAuthInput block actions. Gating it
+        once a client had shown PlayerAuthInput actions used to swallow the client's
+        ABORT_BREAK when it looked away, so a break never stopped.
         """
-        if self.seen_block_actions:
-            return
         try:
             r = ByteReader(body)
             actor = r.read_varuint64()
@@ -2404,25 +3307,101 @@ class Session:
             return
         if actor != self.rid:
             return
-        if action == BA_START_BREAK:
-            self.start_break(pos, face)
-        elif action in (BA_CONTINUE_DESTROY_BLOCK, BA_CRACK_BREAK):
-            # Same heartbeat the PlayerAuthInput path gives: without it a legacy client
-            # starts the break and the server timer never sees another input, so the
-            # block never finishes breaking.
-            self.continue_break(pos, face)
-        elif action == BA_PREDICT_DESTROY_BLOCK:
-            # The client's guess that the block is gone. The server owns the timing
-            # (serverAuthoritativeBlockBreaking), so acting on it would destroy the block
-            # long before hardness*5 elapsed - logged instead of honoured.
-            if self.break_target == tuple(pos):
-                dbg(
-                    "World",
-                    "client predicted destroy at %.0f%%, waiting for the server timer"
-                    % (self.break_progress * 100),
-                )
+        self.player_action_from_data(action, pos, face)
+
+    def player_action_from_data(self, action, pos, face):
+        """InGamePacketHandler::handlePlayerActionFromData - one switch for both transports."""
+        if action == 7:  # PlayerAction::RESPAWN - the death screen's Respawn button
+            self.respawn()
+            return True
+        if action in (BA_START_BREAK, BA_CONTINUE_DESTROY_BLOCK):
+            if not 0 <= face < 6:
+                return False
+            if self.last_block_attacked is not None and tuple(pos) == self.last_block_attacked:
+                # The client re-sends CONTINUE for the block it is already destroying right
+                # before PREDICT_DESTROY; replaying it would fire a spurious left-click.
+                return True
+            if not self.attack_block(pos, face):
+                self.sync_blocks_nearby(pos, face)
+            self.last_block_attacked = tuple(pos)
         elif action in (BA_ABORT_BREAK, BA_STOP_BREAK):
             self.stop_break(pos)
+            self.last_block_attacked = None
+        elif action == BA_CRACK_BREAK:
+            if not 0 <= face < 6:
+                return False
+            self.continue_break(pos, face)
+            self.last_block_attacked = tuple(pos)
+        elif action == BA_PREDICT_DESTROY_BLOCK:
+            # The client believes the block is gone. The server owns the timing, but if our
+            # own timer already agreed the block is due we finish it now; otherwise the
+            # client is resynced with the block it tried to predict away.
+            if not self.finish_break(pos):
+                self.sync_blocks_nearby(pos, face)
+            self.last_block_attacked = None
+        elif action in (
+            BA_INTERACT_BLOCK,
+            BA_CREATIVE_PLAYER_DESTROY_BLOCK,  # redundant under server-auth breaking
+            BA_GET_UPDATED_BLOCK,
+            BA_START_ITEM_USE_ON,
+            BA_STOP_ITEM_USE_ON,
+            BA_START_SLEEPING,
+            BA_STOP_SLEEPING,
+        ):
+            return True
+        else:
+            dbg("World", "unhandled player action %d" % action)
+            return False
+        return True
+
+    def attack_block(self, pos, face):
+        """Player::attackBlock - the left-click entry point that starts a break."""
+        if self._distance_sq(pos) > 10000:  # 100 blocks - a sanity bound, not anti-cheat
+            return False
+        key = get_block(*pos)
+        ev = events.call(
+            PlayerInteractEvent(
+                self,
+                self._held_slot_item() or ITEM_AIR,
+                ACTION_CLICK_BLOCK,
+                tuple(pos),
+                face,
+            )
+        )
+        if ev.is_cancelled:
+            return False
+        # Player::attackBlock always animates the swing, whether or not the block breaks.
+        self.broadcast_arm_swing()
+        if not self._block_reach_ok(pos):
+            return self._reject_break(pos, "out of reach")
+        duration = self._break_duration(key)
+        if duration is None:
+            return self._reject_break(pos, "cannot break %s" % key)
+        if duration == 0.0:
+            return self.finish_break(pos)
+        return self.start_break(pos, face)
+
+    def _distance_sq(self, pos):
+        f = self.feet()
+        dx = (pos[0] + 0.5) - f[0]
+        dy = (pos[1] + 0.5) - (f[1] + 1.62)
+        dz = (pos[2] + 0.5) - f[2]
+        return dx * dx + dy * dy + dz * dz
+
+    def sync_blocks_nearby(self, pos, face):
+        """InGamePacketHandler::syncBlocksNearby - correct a mispredicted block.
+
+        When a break/place is refused the client has usually already predicted the
+        result, so the real block is pushed back at it.
+        """
+        if not (config.MIN_Y <= pos[1] <= config.MAX_Y):
+            return
+        key = get_block(*pos)
+        if key not in BLOCK_RUNTIME:
+            return
+        self.send_packet(
+            PID_UPDATE_BLOCK, build_update_block(pos[0], pos[1], pos[2], key)
+        )
 
     def max_reach(self):
         """PocketMine Player::MAX_REACH_DISTANCE_SURVIVAL = 7, CREATIVE = 13."""
@@ -2441,6 +3420,17 @@ class Session:
             return 0
         return self.inventory[self.selected_slot][0]
 
+    def attack_damage_value(self):
+        """Melee damage from the held item, modified by Strength / Weakness effects."""
+        value = WEAPON_DAMAGE.get(self.held_item_id(), 1)
+        strength = self.get_effect(effect_types.STRENGTH)
+        if strength is not None:
+            value += 3 * (strength["amp"] + 1)
+        weakness = self.get_effect(effect_types.WEAKNESS)
+        if weakness is not None:
+            value = max(0, value - 4 * (weakness["amp"] + 1))
+        return float(value)
+
     def _break_duration(self, key):
         """Seconds needed to break `key` with the currently held item.
 
@@ -2454,16 +3444,40 @@ class Session:
             return None
         if self.gamemode_is_creative():
             return 0.0
-        return break_seconds(
+        seconds = break_seconds(
             key,
             self.held_item_id(),
             on_ground=self.on_ground,
             flying=self.flying or self.gliding,
             underwater=self.head_in_water(),
         )
+        mult = effect_types.break_speed_multiplier(self)
+        return seconds / mult if mult > 0 else seconds
 
     def gamemode_is_creative(self):
         return self.gamemode in (1, 6)
+
+    def set_gamemode(self, mode):
+        """Player::setGamemode - switch gamemode and resync abilities/metadata/player list."""
+        try:
+            mode = int(mode)
+        except (TypeError, ValueError):
+            return False
+        if mode not in config.VALID_GAMEMODES:
+            return False
+        self.gamemode = mode
+        self.flying = False
+        self.allow_flight = mode in (1, 6)
+        w = ByteWriter()
+        w.write_varint32(mode)
+        self.send_packet(PID_SET_PLAYER_GAME_TYPE, w.get())
+        self.sync_abilities()
+        self.send_data(to_all=True)
+        try:
+            self.srv.broadcast([self._pk(PID_PLAYER_LIST, build_player_list_add([self]))])
+        except Exception:
+            pass
+        return True
 
     def sync_abilities(self):
         """Send UpdateAbilitiesPacket built from *this* session's state.
@@ -2615,13 +3629,12 @@ class Session:
         if duration <= 0.0 or get_block(*self.break_target) != key:
             self._clear_break()
             return
-        # Releasing the button is handled explicitly by STOP_BREAK / ABORT_BREAK. This timeout is
-        # only a safety net against a stalled client: it fires when no PlayerAuthInput and no
-        # break action has arrived for a while, so a dropped packet stream cannot leave a
-        # block cracking forever.
-        if now - max(self.break_input, self.last_input_at) > BREAK_INPUT_TIMEOUT:
-            self._clear_break()
-            return
+        # There is deliberately no input watchdog here. PocketMine's
+        # SurvivalBlockBreakHandler keeps progressing until the client sends ABORT/STOP_BREAK
+        # or walks out of range; the client does not re-send a heartbeat every tick, so any
+        # "no input for N seconds" timeout either never fires (if it counts every
+        # PlayerAuthInput, which is what made a break continue after turning away) or cancels
+        # every long break. STOP_BREAK/ABORT_BREAK and the reach check below do the stopping.
         self.break_progress = min(
             1.0, self.break_progress + max(0.0, now - self.break_last) / duration
         )
@@ -2659,8 +3672,14 @@ class Session:
         if ev.is_cancelled:
             return False
         log("World", "%s BROKE %s at %d,%d,%d" % (self.name, key, pos[0], pos[1], pos[2]))
-        self.play_sound_at(pos[0], pos[1], pos[2], block_sound(key, SOUND_BREAK), 0.8)
-        return self.srv.break_block(self, pos[0], pos[1], pos[2], key)
+        self._play_block_level_sound(pos, key, SOUND_BREAK_EVENT)
+        self.add_exhaustion(0.005)  # PlayerExhaustEvent::CAUSE_MINING
+        ok = self.srv.break_block(self, pos[0], pos[1], pos[2], key)
+        if ok:
+            xp = BLOCK_XP.get(key)
+            if xp:
+                self._drop_xp(xp, (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5))
+        return ok
 
     def teleport(self, x, y, z, yaw=None, pitch=None):
         """Player::teleport: x/y/z are the feet position. Loads the target area first, then moves the client."""

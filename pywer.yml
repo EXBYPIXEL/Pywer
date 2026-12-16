@@ -53,8 +53,9 @@ gameplay:
   # Seconds without a continue-destroy-block packet before a block break is cancelled.
   break-input-timeout: 0.5
 
-  # Send network block ids as an FNV-1a hash of the block state instead of a palette index.
-  use-block-hashes: true
+  # Tell the client network block ids are state hashes. Must stay false: pywer sends
+  # canonical palette indices, so the client must resolve them as indices.
+  use-block-hashes: false
 
 packets:
   # Send the creative item list to joining players.
@@ -68,7 +69,7 @@ packets:
 
 debug:
   # Log the hex of important packets, so start-up and login can be followed.
-  connection: false
+  connection: true
 
   # Log every packet id that passes through a session.
-  packets: false
+  packets: true

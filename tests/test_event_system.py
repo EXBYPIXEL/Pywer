@@ -60,15 +60,19 @@ class TestEventSystem(unittest.TestCase):
             def on_low(self, event):
                 event.cancel()
 
+            # legacy alias: ignore_cancelled=True == handle_cancelled=False == skip
             @listen(priority=EventPriority.NORMAL, ignore_cancelled=True)
             def on_normal(self, event):
                 saw_chat.append("NORMAL")
 
+            # legacy alias inverted: ignore_cancelled=False == handle_cancelled=True == run
             @listen(priority=EventPriority.HIGH, ignore_cancelled=False)
             def on_high(self, event):
                 saw_chat.append("HIGH")
 
-            @listen(priority=EventPriority.MONITOR)
+            # PocketMine semantics: a listener only runs after cancellation when it
+            # opts in with handle_cancelled=True.
+            @listen(priority=EventPriority.MONITOR, handle_cancelled=True)
             def on_monitor(self, event):
                 saw_chat.append("MONITOR")
 
@@ -77,6 +81,29 @@ class TestEventSystem(unittest.TestCase):
         bus.call(event)
         self.assertTrue(event.is_cancelled)
         self.assertEqual(saw_chat, ["HIGH", "MONITOR"])
+
+    def test_default_monitor_is_skipped_when_cancelled(self):
+        """PocketMine parity: MONITOR is not force-run; handle_cancelled decides."""
+        bus = EventManager()
+        order = []
+
+        class MonitorListener(Listener):
+            @listen(priority=EventPriority.LOW)
+            def on_low(self, event):
+                event.cancel()
+
+            @listen(priority=EventPriority.MONITOR)
+            def on_monitor(self, event):
+                order.append("MONITOR")
+
+        bus.register_listener(MonitorListener())
+        bus.call(PlayerChatEvent(None, "bad word"))
+
+        self.assertEqual(order, [])
+
+    def test_priority_values_match_pocketmine(self):
+        self.assertEqual(EventPriority.LOWEST, 5)
+        self.assertEqual(EventPriority.MONITOR, 0)
 
     def test_fault_isolation(self):
         bus = EventManager()

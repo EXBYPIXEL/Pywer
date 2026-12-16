@@ -64,7 +64,11 @@ class PredictionTracker:
         A negative client id refers to a past *request*; anything else is a server stack id.
         """
         info = self.info(container_id, slot)
-        if info is None or info.stack_id == 0:
+        if info is None:
+            # Untracked container (chest / furnace window): accept the client's id rather
+            # than rejecting every transfer into it.
+            return True
+        if info.stack_id == 0:
             return client_stack_id <= 0
         if client_stack_id < 0:
             return info.request_id == client_stack_id

@@ -56,6 +56,9 @@ def ability_bits(gamemode=None, flying=False, allow_flight=None):
         if not spectator:
             bits |= 1 << ability
     bits |= 1 << ABILITY_TELEPORT
+    if gamemode == 0:
+        # A normal member does not get teleport (PocketMine only grants it to operators).
+        bits &= ~(1 << ABILITY_TELEPORT)
     if creative:
         bits |= (1 << ABILITY_INVULNERABLE) | (1 << ABILITY_INFINITE_RESOURCES)
     if gamemode in (1, 6):
@@ -72,13 +75,16 @@ def build_abilities_payload(
 ):
     """AbilitiesData + one base layer (PlayerPermission::MEMBER, CommandPermission::NORMAL)."""
     bits = ability_bits(gamemode, flying, allow_flight)
-    set_abilities = bits | (1 << ABILITY_FLY_SPEED) | (1 << ABILITY_WALK_SPEED)
+    # PocketMine defines EVERY base ability in the layer's bitmask and only the enabled
+    # ones as values (0x7FFFF / 0x3F for a survival member). Encoding the enabled set into
+    # the bitmask too leaves abilities undefined and makes the client misbehave.
+    set_abilities = (1 << 19) - 1  # all base abilities BUILD..PRIVILEGED_BUILDER
     w = ByteWriter()
     w.write_i64(unique_id)
-    w.write_u8(1).write_u8(0)  # command permission (operator), player permission (member)
+    w.write_u8(1).write_u8(0)  # player permission (member), command permission (normal)
     w.write_u8(1)  # one ability layer
     w.write_u16_le(1)  # LAYER_BASE
-    w.write_u32_le(set_abilities).write_u32_le(set_abilities)
+    w.write_u32_le(set_abilities).write_u32_le(bits)
     w.write_float(fly_speed).write_float(walk_speed)
     return w.get()
 
@@ -97,7 +103,7 @@ def build_update_adventure_settings(
     no_attacking_players=False,
     world_immutable=False,
     show_name_tags=True,
-    auto_jump=False,
+    auto_jump=True,
 ):
     """UpdateAdventureSettingsPacket - PocketMine's syncAdventureSettings() values."""
     w = ByteWriter()

@@ -18,3 +18,16 @@ def build_add_item_actor(runtime_id, item_key, count, pos, velocity=(0.0, 0.0, 0
     w.write_varuint32(0)  # ItemEntity network metadata is empty in this implementation
     w.write_bool(False)
     return w.get()
+
+
+def build_take_item_actor(taker_rid, item_rid):
+    """TakeItemActorPacket - the item entity was collected by a player.
+
+    The client plays the item pickup sound and animates the stack flying to the player
+    when it receives this (PocketMine's StandardEntityEventBroadcaster::onItemEntityDestroyed).
+    Wire order is item actor runtime id first, then the taker (collector) id.
+    """
+    w = ByteWriter()
+    w.write_varuint64(item_rid)
+    w.write_varuint64(taker_rid)
+    return w.get()

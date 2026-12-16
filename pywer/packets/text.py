@@ -11,9 +11,9 @@ def build_text(ttype, source, message):
     if ttype in (1, 7, 8):
         w.write_string(source)
     w.write_string(message)
-    w.write_string("")
-    w.write_string("")
-    w.write_string(message)
+    w.write_string("")  # xboxUserId
+    w.write_string("")  # platformChatId
+    w.write_string("")  # filteredMessage
     return w.get()
 
 

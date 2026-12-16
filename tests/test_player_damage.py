@@ -177,6 +177,7 @@ class TestPlayerDamage(unittest.TestCase):
         self.subscribe(PlayerRespawnEvent, respawns.append)
         self.sess.health = 2.0
         self.sess.damage(5.0)
+        self.sess.respawn()
         self.assertEqual(len(deaths), 1)
         self.assertIn("died", deaths[0].death_message)
         self.assertEqual(len(respawns), 1)
@@ -203,6 +204,7 @@ class TestPlayerDamage(unittest.TestCase):
     def test_death_resends_health_after_respawn(self):
         self.sess.health = 2.0
         self.sess.damage(5.0)
+        self.sess.respawn()
         health_payloads = [
             c[0][1] for c in self.sess.send_packet.call_args_list if c[0][0] == PID_UPDATE_ATTRIBUTES
         ]
@@ -226,6 +228,7 @@ class TestPlayerDamage(unittest.TestCase):
         self.subscribe(PlayerRespawnEvent, choose)
         self.sess.health = 2.0
         self.sess.damage(5.0)
+        self.sess.respawn()
 
         self.assertEqual(self.sess.teleport.call_args[0], (5.0, 70.0, 5.0))
 
@@ -238,6 +241,7 @@ class TestPlayerDamage(unittest.TestCase):
         self.subscribe(PlayerRespawnEvent, note)
         self.sess.health = 2.0
         self.sess.damage(5.0)
+        self.sess.respawn()
 
         self.assertEqual(len(seen_at_call), 1)
         # teleport() is a MagicMock, so the player had not moved when the event ran.
@@ -247,6 +251,7 @@ class TestPlayerDamage(unittest.TestCase):
         self.subscribe(PlayerRespawnEvent, lambda ev: setattr(ev, "respawn_pos", None))
         self.sess.health = 2.0
         self.sess.damage(5.0)
+        self.sess.respawn()
 
         args = self.sess.teleport.call_args[0]
         self.assertEqual(args, (SPAWN[0] + 0.5, SPAWN[1] + 1.0, SPAWN[2] + 0.5))

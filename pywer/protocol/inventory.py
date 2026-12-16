@@ -116,6 +116,7 @@ WINDOW_NONE = -9
 WINDOW_INVENTORY = -1
 WINDOW_CONTAINER = 0
 WINDOW_WORKBENCH = 1
+WINDOW_FURNACE = 2
 
 
 def item_stack_id(item):
@@ -128,7 +129,8 @@ def item_stack_id(item):
 def build_inventory_stack(item, stack_id=0):
     if item[1] <= 0:
         return b"\x00"
-    item_id, count, meta = item
+    item_id, count, meta = item[0], item[1], item[2]
+    nbt = item[3] if len(item) > 3 else b""
     key = item_key_for_id(item_id)
     block_rid = (BLOCK_RUNTIME.get(key, 0) if key not in (None, "air", "water") else 0) & 0xFFFFFFFF
     w = ByteWriter()
@@ -139,7 +141,7 @@ def build_inventory_stack(item, stack_id=0):
     if stack_id:
         w.write_varint32(stack_id)
     w.write_varint32(block_rid)
-    w.write_string(EMPTY_ITEM_EXTRA)
+    w.write_string(nbt if nbt else EMPTY_ITEM_EXTRA)
     return w.get()
 
 
@@ -222,6 +224,41 @@ def read_stack_slot(r):
     return cid, slot, stack_id
 
 
+def read_item_stack_without_id(r):
+    """getItemStackWithoutStackId: empty (id 0) or id, count, meta, blockRuntimeId, extra."""
+    if r.read_varint32() == 0:
+        return
+    r.read_u16_le()  # count (LShort)
+    r.read_varuint32()  # meta
+    r.read_varint32()  # block runtime id
+    r.read_string()  # raw extra data
+
+
+def read_recipe_ingredient(r):
+    """RecipeIngredient: descriptor type byte, descriptor, then a zigzag count.
+
+    Used only to consume the ingredient list of a CraftRecipeAuto action so the rest of
+    the ItemStackRequest stays aligned (the recipe itself is matched against the grid).
+    """
+    dtype = r.read_u8()
+    if dtype == 1:  # INT_ID_META
+        if r.read_i16() != 0:
+            r.read_i16()  # meta
+    elif dtype == 2:  # MOLANG
+        r.read_string()
+        r.read_u8()  # version
+    elif dtype == 3:  # TAG
+        r.read_string()
+    elif dtype == 4:  # STRING_ID_META
+        r.read_string()
+        r.read_i16()  # meta
+    elif dtype == 5:  # COMPLEX_ALIAS
+        r.read_string()
+    else:
+        raise ValueError("unknown recipe ingredient descriptor %d" % dtype)
+    r.read_varint32()  # count (zigzag)
+
+
 def parse_item_stack_request(body):
     """ItemStackRequestPacket::decodePayload.
 
@@ -275,9 +312,21 @@ def parse_item_stack_request(body):
                 reps = r.read_u8()
                 acts.append((typ, recipe, reps))
             elif typ == 13:  # CRAFTING_RECIPE_AUTO
-                raise ValueError("CRAFTING_RECIPE_AUTO is not supported")
-            elif typ == 14:  # CREATIVE_CREATE
-                acts.append((typ, r.read_varuint32(), r.read_u8()))
+                recipe = r.read_varuint32()
+                reps = r.read_u8()
+                r.read_u8()  # repetitions sent twice by the client
+                for _ in range(r.read_u8()):
+                    read_recipe_ingredient(r)
+                acts.append((typ, recipe, reps))
+            elif typ == 18:  # CRAFTING_NON_IMPLEMENTED_DEPRECATED (no payload)
+                acts.append((typ,))
+            elif typ == 19:  # CRAFTING_RESULTS_DEPRECATED
+                for _ in range(r.read_varuint32()):
+                    read_item_stack_without_id(r)
+                r.read_u8()  # iterations
+                acts.append((typ,))
+            elif typ == 14:  # CREATIVE_CREATE (creativeItemNetId only, no count)
+                acts.append((typ, r.read_varuint32()))
             else:
                 # We deliberately reject unknown schemas instead of desynchronising the packet.
                 raise ValueError("unsupported ItemStackRequest action %d" % typ)

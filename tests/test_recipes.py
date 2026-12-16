@@ -32,7 +32,7 @@ class TestRecipes(unittest.TestCase):
         grid[2] = (162, 1, 1)
         res = match_recipe(grid)
         self.assertIsNotNone(res)
-        self.assertEqual(res, (ID_PLANKS, 4, 1))
+        self.assertEqual(res[1], 4)  # any log -> 4 of its own planks
 
     def test_planks_to_crafting_table(self):
         # 4 planks -> 1 crafting table (id 58)

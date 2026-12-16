@@ -39,6 +39,35 @@ def build_add_player(p):
         )
     )
     w.write_varuint32(0)  # entity links
-    w.write_string(str(p.client_data.get("DeviceId", "")))
-    w.write_i32(int(p.client_data.get("DeviceOS", 0) or 0))
+    # PocketMine deliberately omits device identifiers and reports UNKNOWN here.
+    # Besides avoiding disclosure, this keeps the client-facing player data stable:
+    # the pause menu may use the platform value when building player UI elements.
+    w.write_string("")
+    w.write_i32(-1)  # DeviceOS::UNKNOWN
+    return w.get()
+
+SET_SPAWN_TYPE_PLAYER = 0
+SET_SPAWN_TYPE_WORLD = 1
+_INT32_MIN = -2147483648
+
+
+def build_set_spawn_position(spawn_type, position, dimension=0, causing_position=None):
+    """SetSpawnPositionPacket (id 43).
+
+    Tells the client where the world/player spawn is. PocketMine sends this right after
+    spawn (``NetworkSession::syncWorldSpawnPoint``); without it the client's spawn point
+    is unset and UIs that read it (the pause menu / respawn) fail.
+    """
+    import math
+
+    w = ByteWriter()
+    w.write_varint32(int(spawn_type))
+    w.write_varint32(int(math.floor(position[0])))
+    w.write_varuint32(int(math.floor(position[1])) & 0xFFFFFFFF)
+    w.write_varint32(int(math.floor(position[2])))
+    w.write_varint32(int(dimension))
+    cp = causing_position if causing_position is not None else (_INT32_MIN, _INT32_MIN, _INT32_MIN)
+    w.write_varint32(int(cp[0]))
+    w.write_varuint32(int(cp[1]) & 0xFFFFFFFF)
+    w.write_varint32(int(cp[2]))
     return w.get()

@@ -109,3 +109,56 @@ class ItemEntity(Entity):
         ):
             return False
         return True
+
+
+XP_LIFETIME = 600.0
+XP_PICKUP_RANGE = 1.5
+XP_MAGNET_RANGE = 6.0
+XP_GRAVITY = 0.04
+XP_DRAG = 0.94
+
+
+class ExperienceOrb(Entity):
+    """Experience orb: falls, is pulled toward the nearest player, and is collected."""
+
+    def __init__(
+        self,
+        srv,
+        rid,
+        xp=1,
+        pos=(0.0, 0.0, 0.0),
+        motion=(0.0, 0.0, 0.0),
+        spawned_at=0.0,
+    ):
+        super().__init__(srv, rid, pos, motion)
+        self.xp = max(1, int(xp))
+        self.spawned_at = float(spawned_at)
+        self.identifier = "minecraft:xp_orb"
+        self.width = 0.25
+        self.height = 0.25
+
+    def tick(self, now, dt, world_is_solid):
+        if now - self.spawned_at >= XP_LIFETIME:
+            self.dead = True
+            return False
+        x, y, z = self.pos
+        vx, vy, vz = self.motion
+
+        def solid(px, py, pz):
+            return world_is_solid(math.floor(px), math.floor(py), math.floor(pz))
+
+        vy -= XP_GRAVITY
+        nx, ny, nz = x + vx, y + vy, z + vz
+        if solid(nx, y, z):
+            vx = 0.0
+            nx = x
+        if solid(x, y, nz):
+            vz = 0.0
+            nz = z
+        if solid(nx, ny, nz) or solid(nx, y - 0.02, nz):
+            vy = 0.0
+            ny = y
+        moved = (nx, ny, nz) != (x, y, z)
+        self.pos = (nx, ny, nz)
+        self.motion = (vx * XP_DRAG, vy * XP_DRAG, vz * XP_DRAG)
+        return moved

@@ -12,7 +12,14 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
 from ..event import EntityDespawnEvent, EntitySpawnEvent
 from ..event import manager as events
 from .base import Entity
-from .item import ItemEntity, MERGE_RANGE, PICKUP_DELAY
+from .item import (
+    ItemEntity,
+    ExperienceOrb,
+    MERGE_RANGE,
+    PICKUP_DELAY,
+    XP_MAGNET_RANGE,
+    XP_PICKUP_RANGE,
+)
 
 
 def resolve_actor(srv: Any, rid: Any) -> Any:
@@ -347,6 +354,43 @@ class EntityManager:
                             )
                         )
 
+            if isinstance(e, ExperienceOrb):
+                best_p = None
+                best_d = 1e18
+                for p in players:
+                    fx, fy, fz = p.feet()
+                    d = (fx - e.pos[0]) ** 2 + (fy + 0.9 - e.pos[1]) ** 2 + (fz - e.pos[2]) ** 2
+                    if d < best_d:
+                        best_d = d
+                        best_p = p
+                if best_p is not None:
+                    if best_d <= XP_PICKUP_RANGE * XP_PICKUP_RANGE:
+                        best_p.add_xp(e.xp)
+                        try:
+                            from ..protocol.packet_ids import PID_TAKE_ITEM_ACTOR
+                            from ..packets.item_actor import build_take_item_actor
+
+                            self.srv.broadcast(
+                                [
+                                    Session._pk(
+                                        PID_TAKE_ITEM_ACTOR,
+                                        build_take_item_actor(best_p.rid, e.rid),
+                                    )
+                                ]
+                            )
+                        except Exception:
+                            pass
+                        self.remove(e.rid)
+                        continue
+                    if best_d <= XP_MAGNET_RANGE * XP_MAGNET_RANGE:
+                        fx, fy, fz = best_p.feet()
+                        dx = fx - e.pos[0]
+                        dy = (fy + 0.9) - e.pos[1]
+                        dz = fz - e.pos[2]
+                        dist = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+                        e.motion = (dx / dist * 0.35, dy / dist * 0.35, dz / dist * 0.35)
+                continue
+
             # Check item pickup for ItemEntity
             if isinstance(e, ItemEntity):
                 # An item key with no runtime id can never be handed to a player, so
@@ -369,6 +413,24 @@ class EntityManager:
                     e.count = left
                     p.sync_inventory()
                     if e.count <= 0:
+                        # TakeItemActor makes the client play the pickup sound and animate
+                        # the stack flying to the player (PocketMine parity). Send it before
+                        # RemoveActor so the client sees the collection, not just a despawn.
+                        try:
+                            from ..protocol.packet_ids import PID_TAKE_ITEM_ACTOR
+                            from ..packets.item_actor import build_take_item_actor
+                            from ..player.session import Session
+
+                            self.srv.broadcast(
+                                [
+                                    Session._pk(
+                                        PID_TAKE_ITEM_ACTOR,
+                                        build_take_item_actor(p.rid, e.rid),
+                                    )
+                                ]
+                            )
+                        except Exception:
+                            pass
                         self.remove(e.rid)
                     # Whatever did not fit stays in the world for the next attempt.
                     break

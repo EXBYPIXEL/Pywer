@@ -34,7 +34,9 @@ from pywer.player.inventory import ITEM_AIR
 from pywer.player.inventory_manager import InventoryError, InventoryManager
 from pywer.player.session import Session
 from pywer.protocol.flags import (
+    BA_ABORT_BREAK,
     BA_CONTINUE_DESTROY_BLOCK,
+    BA_CRACK_BREAK,
     BA_PREDICT_DESTROY_BLOCK,
     BA_START_BREAK,
     F_START_FLYING,
@@ -60,8 +62,8 @@ ABILITIES_PAYLOAD_LEN = 29
 
 
 def abilities_bits(payload):
-    """set_abilities of the base layer inside an AbilitiesData payload."""
-    return struct.unpack_from("<I", payload, ABILITIES_BITS_OFFSET)[0]
+    """enabled-abilities (values) mask of the base layer inside an AbilitiesData payload."""
+    return struct.unpack_from("<I", payload, ABILITIES_BITS_OFFSET + 4)[0]
 
 
 def decode_add_player(data):
@@ -80,12 +82,22 @@ def decode_add_player(data):
     for _ in range(r.read_varuint32()):  # metadata entries: (key, type, value)
         r.read_varuint32()
         typ = r.read_varuint32()
-        if typ == 7:
-            r.read_varint64()
+        if typ == 0:
+            r.read_u8()
+        elif typ == 1:
+            r.read_i16()
+        elif typ == 2:
+            r.read_varint32()
         elif typ == 3:
             r.read_float()
         elif typ == 4:
             r.read_string()
+        elif typ == 6:
+            r.read_varint32()
+            r.read_varuint32()
+            r.read_varint32()
+        elif typ == 7:
+            r.read_varint64()
         else:
             raise AssertionError("unexpected metadata type %d" % typ)
     r.read_varuint32()  # synced properties
@@ -439,29 +451,55 @@ class TestPlayerInteractEvent(DispatchCase):
 
 
 class TestLegacyPlayerAction(DispatchCase):
-    def test_continue_break_reaches_the_break_timer(self):
+    def test_start_break_routes_to_attack_block(self):
         sess = self.make_session()
-        sess.continue_break = MagicMock(return_value=True)
+        sess.attack_block = MagicMock(return_value=True)
+        sess.handle_player_action(player_action_body(sess.rid, BA_START_BREAK, (10, 64, 10), 1))
+        sess.attack_block.assert_called_once_with((10, 64, 10), 1)
+        self.assertEqual(sess.last_block_attacked, (10, 64, 10))
+
+    def test_continue_destroy_routes_to_attack_block_like_pocketmine(self):
+        # PocketMine treats CONTINUE_DESTROY_BLOCK exactly like START_BREAK.
+        sess = self.make_session()
+        sess.attack_block = MagicMock(return_value=True)
         sess.handle_player_action(
             player_action_body(sess.rid, BA_CONTINUE_DESTROY_BLOCK, (10, 64, 10), 1)
         )
-        sess.continue_break.assert_called_once_with((10, 64, 10), 1)
+        sess.attack_block.assert_called_once_with((10, 64, 10), 1)
 
-    def test_start_break_still_starts_a_break(self):
+    def test_duplicate_action_on_the_same_block_is_ignored(self):
         sess = self.make_session()
-        sess.start_break = MagicMock()
+        sess.last_block_attacked = (10, 64, 10)
+        sess.attack_block = MagicMock(return_value=True)
         sess.handle_player_action(player_action_body(sess.rid, BA_START_BREAK, (10, 64, 10), 1))
-        sess.start_break.assert_called_once_with((10, 64, 10), 1)
+        sess.attack_block.assert_not_called()
 
     def test_start_break_below_y_zero_reaches_the_handler(self):
         # Y travels as an unsigned varint, so without sign extension the decoder turns
         # -1 into 4294967295 and every block below y=0 is rejected as out of world.
         sess = self.make_session()
-        sess.start_break = MagicMock()
+        sess.attack_block = MagicMock(return_value=True)
         sess.handle_player_action(
             player_action_body(sess.rid, BA_START_BREAK, (10, -1, 10), 1)
         )
-        sess.start_break.assert_called_once_with((10, -1, 10), 1)
+        sess.attack_block.assert_called_once_with((10, -1, 10), 1)
+
+    def test_crack_break_reaches_the_break_timer(self):
+        sess = self.make_session()
+        sess.continue_break = MagicMock(return_value=True)
+        sess.handle_player_action(
+            player_action_body(sess.rid, BA_CRACK_BREAK, (10, 64, 10), 1)
+        )
+        sess.continue_break.assert_called_once_with((10, 64, 10), 1)
+
+    def test_abort_break_stops_the_break(self):
+        sess = self.make_session()
+        sess.stop_break = MagicMock(return_value=True)
+        sess.handle_player_action(
+            player_action_body(sess.rid, BA_ABORT_BREAK, (10, 64, 10), 1)
+        )
+        sess.stop_break.assert_called_once_with((10, 64, 10))
+        self.assertIsNone(sess.last_block_attacked)
 
     def test_read_block_pos_sign_extends_unsigned_y(self):
         w = ByteWriter()
@@ -469,25 +507,23 @@ class TestLegacyPlayerAction(DispatchCase):
 
         self.assertEqual(read_block_pos(ByteReader(w.get())), (-3, -1, 7))
 
-    def test_predict_destroy_is_reported_but_never_honoured(self):
+    def test_predict_destroy_finishes_the_break(self):
         sess = self.make_session()
-        sess.break_target = (10, 64, 10)
-        sess.break_progress = 0.4
-        sess.start_break = MagicMock()
-        sess.stop_break = MagicMock()
+        sess.finish_break = MagicMock(return_value=True)
         sess.handle_player_action(
             player_action_body(sess.rid, BA_PREDICT_DESTROY_BLOCK, (10, 64, 10), 1)
         )
-        self.assertEqual(sess.break_target, (10, 64, 10))
-        sess.start_break.assert_not_called()
-        sess.stop_break.assert_not_called()
+        sess.finish_break.assert_called_once_with((10, 64, 10))
+        self.assertIsNone(sess.last_block_attacked)
 
-    def test_auth_input_actions_win_and_disable_the_fallback(self):
+    def test_player_action_is_still_processed_after_auth_input_actions(self):
+        # The old bug: once a client had sent PlayerAuthInput block actions, PlayerActionPacket
+        # was ignored entirely, which swallowed the ABORT_BREAK sent on turning away.
         sess = self.make_session()
         sess.seen_block_actions = True
-        sess.start_break = MagicMock()
+        sess.attack_block = MagicMock(return_value=True)
         sess.handle_player_action(player_action_body(sess.rid, BA_START_BREAK, (10, 64, 10), 1))
-        sess.start_break.assert_not_called()
+        sess.attack_block.assert_called_once_with((10, 64, 10), 1)
 
 
 class TestBlockInteractEvent(DispatchCase):
@@ -521,7 +557,7 @@ class TestPlayerDropItemEvent(DispatchCase):
         self.legacy_id = next(k for k in ITEM_TO_KEY if item_key_for_id(k))
         self.lst = [(self.legacy_id, 5, 0)]
         self.srv = MagicMock()
-        self.srv.drop_item.side_effect = lambda pos, key, count=1: count
+        self.srv.drop_item.side_effect = lambda pos, key, count=1, motion=None: count
         self.sess = MagicMock()
         self.sess.srv = self.srv
         self.sess.feet.return_value = (0.0, 64.0, 0.0)

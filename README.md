@@ -56,6 +56,13 @@ Built exclusively on the Python standard library, Pywer delivers asynchronous UD
   - Ballistic projectiles: Arrows (damage, stick into blocks) and Snowballs (knockback, shatter).
   - Dropped item entities with gravity, drag, ground bounce, despawning, and automatic item stack merging.
   - Hostile mob AI (Zombies targeting survival players) and passive mobs (Cows).
+- **Survival Gameplay (PocketMine parity):**
+  - Health and damage: fall, void, drowning, suffocation, lava/fire, cactus contact, explosions (TNT), melee (held-item attack damage + Strength/Weakness) and projectiles; armor damage reduction and absorption hearts.
+  - Hunger / saturation / exhaustion with natural regeneration and starvation (same exhaustion amounts as PocketMine).
+  - Experience: XP orbs (spawn, magnet, pickup), levels and attribute/HUD sync.
+  - Status effects (`MobEffect`): speed/haste/mining-fatigue, regeneration/poison/wither, instant health/damage, absorption, jump boost, resistance, fire resistance, water breathing, invisibility.
+  - Food consumption and potion drinking (drink / splash / lingering) with item NBT preservation.
+  - Furnace smelting (fuel + cook timer + XP) and the full vanilla crafting recipe set (shaped / shapeless / smelting) with recipe-book shift-click crafting.
 - **Cross-Platform & Mobile Ready:** Windows, Linux, macOS, and Android (Termux / Pydroid 3).
 
 ---
@@ -69,7 +76,7 @@ Clone the repository and launch directly:
 ```bash
 git clone https://github.com/EXBYPIXEL/Pywer.git
 cd Pywer
-python run.py
+python3 -m pywer
 ```
 
 Or run via module execution:
@@ -213,6 +220,9 @@ Pywer supports unified command dispatching through both `/` and `!` syntax:
 | `/pos` | — | Displays feet position, yaw, pitch, ground state, and fall distance |
 | `/tp <x> <y> <z>` | `/teleport` | Teleports player to relative (`~`) or absolute coordinates |
 | `/give <item> [n] [slot]` | — | Gives an item stack to the player's inventory |
+| `/gamemode <mode>` | `/gm` | Changes game mode (survival/creative/adventure/spectator or 0-3) |
+| `/op <player>` | — | Grants operator status to a player |
+| `/deop <player>` | — | Revokes operator status from a player |
 | `/setblock <x> <y> <z> <block>` | — | Sets a block at coordinates (supports `~` relative coords) |
 | `/inv` | — | Prints contents of active inventory slots |
 | `/blocks` | — | Lists all registered block palette keys |
@@ -229,7 +239,8 @@ Pywer supports unified command dispatching through both `/` and `!` syntax:
 | **Protocol** | Protocol 766 (Bedrock v1.21.50), Handshake, StartGame, CreativeContent, Chunk Sending | ✅ Complete |
 | **World** | Chunks, Palettes, Block Storage, Async Chunk Generation Pipeline, Persistence | ✅ Complete |
 | **Player** | Authentication, Session, Movement & Eye Offsets, Fall Distance, Health, Knockback | ✅ Complete |
-| **Inventory** | Server-Authoritative 36-slot, Containers (Chests, Workbenches), Crafting 2x2 & 3x3, Predictions | ✅ Complete |
+| **Inventory** | Server-Authoritative 36-slot, Containers (Chests, Workbenches, Furnaces), Crafting (full vanilla shaped/shapeless data + shift-click), Predictions, Item NBT | ✅ Complete |
+| **Survival** | Health, Damage (environmental/explosions/armor/absorption), Hunger + Regeneration + Starvation, Experience (orbs/levels), Status Effects, Food & Potions | ✅ Complete |
 | **Entities** | Spatial Bucketing Grid, 3D Raycasting, AABB, Items (Drag/Bounce/Merge), Projectiles (Arrow/Snowball), Mobs (Zombie/Cow) | ✅ Complete |
 | **Event System** | 6 Execution Priorities (`LOWEST` to `MONITOR`), `Cancellable`, `@listen`, Fault Isolation | ✅ Complete |
 | **Plugin API** | Compiled `.pywer` Format, AST Validation CLI, In-Memory Virtual Loader (`importlib.abc`), `PluginBase`, `PluginConfig` | ✅ Complete |
@@ -243,7 +254,7 @@ Pywer supports unified command dispatching through both `/` and `!` syntax:
 Pywer includes automated unit test suites and end-to-end smoke test harnesses:
 
 ```bash
-# Run complete unit test suite (80+ tests)
+# Run complete unit test suite (380+ tests)
 python -m unittest discover tests/ -v
 
 # Run Milestone 4 Event & Plugin Architecture Smoke Test
